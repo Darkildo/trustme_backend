@@ -3305,7 +3305,7 @@ dependencies = [
 
 [[package]]
 name = "trust_message_tcp"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "anyhow",
  "async-nats",
