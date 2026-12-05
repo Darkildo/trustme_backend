@@ -2,6 +2,7 @@ pub mod blob;
 pub mod config;
 pub mod delivery;
 pub mod domain;
+pub mod identity;
 pub mod net;
 pub mod observability;
 pub mod push;
