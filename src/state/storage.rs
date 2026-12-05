@@ -323,6 +323,13 @@ impl Storage {
         crate::state::cert_revocations::CertRevocationStore::open(&self.db)
     }
 
+    /// Состояние идентификаторов пользователя 10.0 (кеш `KeyState`,
+    /// связки с ключом аккаунта, подписанные отзывы): деревья в общей
+    /// базе, как у отзывов сертификатов v1.
+    pub fn user_identity_store(&self) -> Result<crate::state::user_identity::UserIdentityStore> {
+        crate::state::user_identity::UserIdentityStore::open(&self.db)
+    }
+
     /// Хранилище файлов: метаданные в деревьях общей базы, байты — в
     /// каталоге `cfg.dir`. Открывать один раз на процесс: при открытии
     /// идёт сверка с каталогом, а в памяти живут замки скачиваний и

@@ -4,3 +4,4 @@ pub mod push_tokens;
 pub mod queues;
 pub mod registry;
 pub mod storage;
+pub mod user_identity;
