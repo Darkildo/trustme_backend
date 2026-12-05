@@ -112,6 +112,7 @@ async fn revoke(conn: &mut Conn, device_id: u32, issued_before: u64) -> Result<w
             device_id,
             issued_before,
             all: false,
+            ..Default::default()
         }),
     )
     .await
@@ -124,6 +125,7 @@ async fn revoke_all(conn: &mut Conn, device_id: u32) -> Result<wire::QueueAck> {
             device_id,
             issued_before: 0,
             all: true,
+            ..Default::default()
         }),
     )
     .await
