@@ -50,6 +50,7 @@ rate(handshake_admission_rejected_total[5m]) > 0
 | `connection_auth_total` | `result` = `ok` / `unconfirmed` / `limit` / `unavailable` / `revoked` | Сессия подтверждена первым кадром клиента; не подтверждена и закрыта; отбита лимитом сессий; закрыта `AuthError 503`; отбита `AuthError 403` (сертификат устройства отозван) |
 | `connection_lifetime_seconds` | — | Сколько живут сессии |
 | `connection_reset_by_peer_total` | — | Клиент оборвал соединение |
+| `user_identity_total` | `result` = `admitted` / `rotated` / `rejected` / `conflict` / `storage` | Вход с идентификатором 10.0 (`docs/user-id.md`) |
 
 Значения `result` у хендшейка — стабильный контракт, на них строятся
 алерты:
@@ -63,6 +64,8 @@ rate(handshake_admission_rejected_total[5m]) > 0
 | `identity_mismatch` | Заявленный `identityKey` не совпал со статиком | Сломанный или враждебный клиент |
 | `tofu_disabled` | Клиент пришёл по XX, а нода его не принимает | Ожидаемо при `NOISE_ALLOW_TOFU=false` |
 | `unknown_pattern` | Байт паттерна не 1 и не 2 | Мусор или чужой протокол |
+| `user_identity` | Доказательство ID 10.0 или сертификат v2 не прошли проверку (`docs/user-id.md`) | Сломанный или враждебный клиент |
+| `user_identity_conflict` | Откат или развилка цепочки ID 10.0, ключ связан с другим ID, вход в обход ротации | Да: в норме ноль, смотреть warn-логи |
 | `rejected` | Всё остальное: чаще всего чужой пин, также невалидный сертификат устройства, обрыв посреди хендшейка | Всплеск = клиенты не знают ключа |
 
 Отказ во входе по лимиту одновременных хендшейков сюда не попадает — он
