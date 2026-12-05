@@ -114,6 +114,16 @@ pub fn observe_handshake(result: &'static str, pattern: &'static str, elapsed: D
     .record(elapsed.as_secs_f64());
 }
 
+/// Проверка идентификатора пользователя 10.0 при входе (`docs/user-id.md`):
+/// `admitted` — цепочка принята (корень genesis), `rotated` — принята,
+/// корень уже повёрнут (`seq > 0`), `rejected` — доказательство или сертификат v2 не
+/// прошли проверку, `conflict` — откат, развилка или чужая связка ключа
+/// (возможное использование старого корня), `storage` — хранилище не
+/// ответило.
+pub fn observe_user_identity(result: &'static str) {
+    counter!("trust_message_tcp_user_identity_total", "result" => result).increment(1);
+}
+
 pub fn observe_listener_accept_ok() {
     counter!("trust_message_tcp_listener_accept_total", "result" => "ok").increment(1);
 }

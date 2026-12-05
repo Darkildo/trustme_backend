@@ -180,10 +180,24 @@ impl ConnRegistry {
         device_id: DeviceId,
         issued_before: u64,
     ) -> usize {
-        let hit = |entry_device: Option<DeviceId>, cert_not_before: Option<u64>| {
+        self.revoke_where(user, |entry_device, cert_not_before| {
             entry_device == Some(device_id)
                 && cert_not_before.is_some_and(|not_before| not_before < issued_before)
-        };
+        })
+    }
+
+    /// Закрыть все сессии пользователя, в том числе вошедшие ключом
+    /// аккаунта: корень его ID 10.0 повёрнут, и прежний корень (ключ
+    /// аккаунта, сертификаты, подписанные им) больше ничего не доказывает.
+    pub fn revoke_all(&self, user: &UserId) -> usize {
+        self.revoke_where(user, |_, _| true)
+    }
+
+    fn revoke_where(
+        &self,
+        user: &UserId,
+        hit: impl Fn(Option<DeviceId>, Option<u64>) -> bool,
+    ) -> usize {
         let mut revoked = 0usize;
         self.inner.remove_if_mut(user, |_, sessions| {
             sessions.retain(|entry| {

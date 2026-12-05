@@ -52,11 +52,14 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
+use crate::identity::device_cert::CLOCK_SKEW_SECS;
+use crate::identity::{DeviceCertV2, IdentityError, IdentityProof, USER_ID_LEN};
 use crate::net::device_cert::{self, SessionScope};
 use crate::net::framing::PROTO_VERSION;
 use crate::net::rate_limit::unix_now_secs;
 use crate::observability;
 use crate::state::registry::{DeviceId, UserId};
+use crate::state::user_identity::{AdmitError, ProofAdmission, UserIdentityStore};
 use crate::wire::NoiseClientHello;
 
 /// Магия в начале соединения; входит в prologue хендшейка. В little-endian
@@ -424,6 +427,26 @@ pub struct NoiseSessionIdentity {
     pub cert_not_before: Option<u64>,
     /// Роль сессии из hello.
     pub role: SessionRole,
+    /// Идентификатор пользователя 10.0, если клиент его предъявил и цепочка
+    /// проверена. Адрес сессии в фазе 1 — по-прежнему `user_id` выше
+    /// (ключ аккаунта).
+    pub user_identity: Option<AdmittedUserIdentity>,
+}
+
+/// Проверенная идентичность 10.0 сессии.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedUserIdentity {
+    /// `user_id` 10.0.
+    pub user_id: [u8; USER_ID_LEN],
+    /// Номер текущего корня на момент входа.
+    pub root_seq: u32,
+    /// Вход по сертификату устройства v2: его `device_id` (u32 формата v2).
+    /// По нему, `root_seq` и `cert_not_before` сессия сверяется с
+    /// подписанными отзывами.
+    pub cert_v2_device_id: Option<u32>,
+    /// Этот вход продвинул корень ID дальше известного ноде (ротация):
+    /// живые сессии того же ключа аккаунта открыты прежним корнем.
+    pub root_advanced: bool,
 }
 
 /// Кадровый транспорт поверх установленной Noise-сессии: «прочитать кадр /
@@ -515,13 +538,27 @@ where
     /// Весь хендшейк укладывается в `handshake_timeout`: без него повисшее
     /// на первом байте соединение держало бы слот бесплатно.
     pub async fn accept(
-        mut stream: S,
+        stream: S,
         node: &NodeIdentity,
         policy: HandshakePolicy,
     ) -> Result<(Self, NoiseSessionIdentity)> {
+        Self::accept_with_user_identities(stream, node, policy, None).await
+    }
+
+    /// [`Self::accept`] с хранилищем идентификаторов пользователя 10.0:
+    /// доказательство из hello сверяется с кешем состояния ключей (откат и
+    /// развилка — отказ), а продолжение цепочки сохраняется
+    /// (`docs/user-id.md`). Без хранилища (`None`) цепочка проверяется
+    /// целиком, но без кеша и связок — так работают тесты транспорта.
+    pub async fn accept_with_user_identities(
+        mut stream: S,
+        node: &NodeIdentity,
+        policy: HandshakePolicy,
+        identities: Option<&UserIdentityStore>,
+    ) -> Result<(Self, NoiseSessionIdentity)> {
         timeout(
             policy.timeout,
-            Self::accept_inner(&mut stream, node, policy),
+            Self::accept_inner(&mut stream, node, policy, identities),
         )
         .await
         .map_err(|_| anyhow::anyhow!("noise handshake timed out"))?
@@ -542,6 +579,7 @@ where
         stream: &mut S,
         node: &NodeIdentity,
         policy: HandshakePolicy,
+        identities: Option<&UserIdentityStore>,
     ) -> Result<(TransportState, NoiseSessionIdentity)> {
         let mut magic = [0u8; 4];
         stream
@@ -638,6 +676,7 @@ where
             pattern,
             unix_now_secs(),
             policy.device_cert_max_ttl_secs,
+            identities,
         )?;
         let transport = handshake
             .into_transport_mode()
@@ -838,6 +877,42 @@ where
         device_cert: Option<crate::wire::DeviceCertificate>,
         role: SessionRole,
     ) -> Result<TransportState> {
+        let hello = encode_client_hello(identity_key, device_id, device_cert, role)?;
+        Self::connect_ik_payload(stream, node_public, static_secret, &hello).await
+    }
+
+    /// IK-хендшейк с готовым hello (любыми полями, в том числе
+    /// идентификатора пользователя 10.0). Эталонный инициатор для тестов:
+    /// статик — `static_secret`, hello уходит как есть.
+    pub async fn connect_with_hello(
+        mut stream: S,
+        node_public: &[u8; 32],
+        static_secret: &[u8; 32],
+        hello: &NoiseClientHello,
+        handshake_timeout: Duration,
+        max_frame_len: usize,
+    ) -> Result<Self> {
+        let payload = hello.encode_to_vec();
+        let transport = timeout(
+            handshake_timeout,
+            Self::connect_ik_payload(&mut stream, node_public, static_secret, &payload),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("noise handshake timed out"))??;
+        Ok(Self {
+            inner: framed_codec(stream),
+            transport,
+            assembler: FrameAssembler::new(max_frame_len),
+            scratch: vec![0u8; NOISE_MAX_MESSAGE_LEN],
+        })
+    }
+
+    async fn connect_ik_payload(
+        stream: &mut S,
+        node_public: &[u8; 32],
+        static_secret: &[u8; 32],
+        hello: &[u8],
+    ) -> Result<TransportState> {
         // Пин малого порядка — не ключ ноды: DH с такой точкой не зависит
         // от секрета, и хендшейк с клиентом прошёл бы кто угодно. snow
         // нулевой DH-выход не отвергает, поэтому отказ здесь — до первого
@@ -859,10 +934,9 @@ where
             .build_initiator()
             .map_err(|err| anyhow::anyhow!("failed to build noise initiator: {err}"))?;
 
-        let hello = encode_client_hello(identity_key, device_id, device_cert, role)?;
         let mut message = vec![0u8; NOISE_MAX_MESSAGE_LEN];
         let len = handshake
-            .write_message(&hello, &mut message)
+            .write_message(hello, &mut message)
             .map_err(|err| anyhow::anyhow!("failed to build noise handshake message 1: {err}"))?;
         write_handshake_message(stream, &message[..len]).await?;
 
@@ -1102,6 +1176,12 @@ where
 /// аккаунта. Пути не комбинируются: если сертификат есть, он проверяется
 /// целиком, и отката к прямой сверке при неудаче нет — иначе это был бы
 /// оракул.
+///
+/// Идентификатор пользователя 10.0 (`docs/user-id.md`), если клиент его
+/// предъявил, проверяется здесь же: цепочка `user_id → корень → сертификат
+/// v2 → статик`. Сертификат v2 заменяет собой v1; без него вход ключом
+/// аккаунта возможен, только пока корень не повёрнут. Клиент без полей 10.0
+/// входит как прежде, если его ключ не связан с уже повёрнутым ID.
 fn verify_client_identity(
     handshake: &HandshakeState,
     hello: ClientHello,
@@ -1109,46 +1189,97 @@ fn verify_client_identity(
     pattern: NoisePattern,
     now_secs: u64,
     device_cert_max_ttl_secs: u64,
+    identities: Option<&UserIdentityStore>,
 ) -> Result<NoiseSessionIdentity> {
     let remote_static = handshake
         .get_remote_static()
         .ok_or_else(|| anyhow::anyhow!("noise handshake produced no remote static key"))?;
     let remote_static = to_fixed_32(remote_static, "remote static key")?;
 
-    let (scope, cert_not_before, cert_not_after) = match &hello.device_cert {
-        None => {
-            let verifying = VerifyingKey::from_bytes(&hello.identity_key)
-                .context("client identity key is not a valid ed25519 public key")?;
-            // Ключ малого порядка конвертируется в X25519-точку малого
-            // порядка, и DH с ней даёт константу, которую посчитает кто
-            // угодно: snow нулевой DH-выход не отвергает, поэтому без этой
-            // проверки сессию от имени такого `user_id` открыл бы любой, не
-            // владея ни одним секретом.
-            if verifying.is_weak() {
-                bail!("client identity key has small order");
-            }
-            let derived = verifying.to_montgomery().to_bytes();
-            if derived != remote_static {
-                bail!("client identity key does not match the authenticated noise static key");
-            }
-            (SessionScope::FULL, None, None)
-        }
-        Some(cert) => {
-            let verified = device_cert::verify(
-                &hello.identity_key,
-                hello.device_id,
-                cert,
-                now_secs,
-                device_cert_max_ttl_secs,
-            )?;
-            if verified.transport_key != remote_static {
-                bail!("device certificate does not match the authenticated noise static key");
-            }
-            (
-                verified.scope,
-                Some(verified.not_before),
-                Some(verified.not_after),
-            )
+    let cert_v2 = hello
+        .user_identity
+        .as_ref()
+        .and_then(|claim| claim.device_cert_v2.as_deref());
+    let (scope, cert_not_before, cert_not_after, user_identity) = match (
+        cert_v2,
+        &hello.user_identity,
+    ) {
+        (Some(cert_bytes), Some(claim)) => verify_device_cert_v2(
+            &hello,
+            claim,
+            cert_bytes,
+            &remote_static,
+            now_secs,
+            device_cert_max_ttl_secs,
+            identities,
+        )?,
+        _ => {
+            let (scope, cert_not_before, cert_not_after) = match &hello.device_cert {
+                None => {
+                    let verifying = VerifyingKey::from_bytes(&hello.identity_key)
+                        .context("client identity key is not a valid ed25519 public key")?;
+                    // Ключ малого порядка конвертируется в X25519-точку малого
+                    // порядка, и DH с ней даёт константу, которую посчитает кто
+                    // угодно: snow нулевой DH-выход не отвергает, поэтому без этой
+                    // проверки сессию от имени такого `user_id` открыл бы любой, не
+                    // владея ни одним секретом.
+                    if verifying.is_weak() {
+                        bail!("client identity key has small order");
+                    }
+                    let derived = verifying.to_montgomery().to_bytes();
+                    if derived != remote_static {
+                        bail!(
+                            "client identity key does not match the authenticated noise static key"
+                        );
+                    }
+                    (SessionScope::FULL, None, None)
+                }
+                Some(cert) => {
+                    let verified = device_cert::verify(
+                        &hello.identity_key,
+                        hello.device_id,
+                        cert,
+                        now_secs,
+                        device_cert_max_ttl_secs,
+                    )?;
+                    if verified.transport_key != remote_static {
+                        bail!(
+                            "device certificate does not match the authenticated noise static key"
+                        );
+                    }
+                    (
+                        verified.scope,
+                        Some(verified.not_before),
+                        Some(verified.not_after),
+                    )
+                }
+            };
+            // Без сертификата v2 ключ аккаунта (или v1, подписанный им) —
+            // это корень genesis: такой вход возможен только при `seq = 0`.
+            let user_identity = match &hello.user_identity {
+                Some(claim) => {
+                    let (state, root_advanced) =
+                        admit_identity_chain(&hello.identity_key, claim, identities)?;
+                    if state.seq != 0 {
+                        bail!(
+                            "user identity rejected: root was rotated (seq {}), login requires a \
+                             device certificate v2",
+                            state.seq
+                        );
+                    }
+                    Some(AdmittedUserIdentity {
+                        user_id: claim.user_id,
+                        root_seq: state.seq,
+                        cert_v2_device_id: None,
+                        root_advanced,
+                    })
+                }
+                None => {
+                    refuse_legacy_login_after_rotation(&hello.identity_key, identities)?;
+                    None
+                }
+            };
+            (scope, cert_not_before, cert_not_after, user_identity)
         }
     };
 
@@ -1161,7 +1292,149 @@ fn verify_client_identity(
         cert_not_after,
         cert_not_before,
         role: hello.role,
+        user_identity,
     })
+}
+
+/// Права и окно сессии из проверенного сертификата.
+type SessionGrant = (
+    SessionScope,
+    Option<u64>,
+    Option<u64>,
+    Option<AdmittedUserIdentity>,
+);
+
+/// Делегированный вход по сертификату v2 (`docs/user-id.md`): сертификат
+/// выписан этому устройству и этому статику, цепочка ID проверена и
+/// продолжает кеш, сертификат подписан текущим корнем, действует и не
+/// отозван. Дешёвые сверки — до проверки цепочки и подписей.
+fn verify_device_cert_v2(
+    hello: &ClientHello,
+    claim: &HelloUserIdentity,
+    cert_bytes: &[u8],
+    remote_static: &[u8; 32],
+    now_secs: u64,
+    max_ttl_secs: u64,
+    identities: Option<&UserIdentityStore>,
+) -> Result<SessionGrant> {
+    if max_ttl_secs == 0 {
+        bail!("device certificates are disabled on this node");
+    }
+    let device_id = hello
+        .device_id
+        .context("device certificate v2 requires a device id")?;
+    let cert = DeviceCertV2::from_bytes(cert_bytes).map_err(identity_rejected)?;
+    if cert.fields.device_id != u32::from(device_id) {
+        bail!("device certificate v2 was issued to another device");
+    }
+    if &cert.fields.transport_key != remote_static {
+        bail!("device certificate v2 does not match the authenticated noise static key");
+    }
+    let (state, root_advanced) = admit_identity_chain(&hello.identity_key, claim, identities)?;
+    let revocations = match identities {
+        Some(store) => store.revocations(&claim.user_id, state.seq)?,
+        None => Vec::new(),
+    };
+    let fields = cert
+        .verify(&state, &revocations, now_secs, Some(max_ttl_secs))
+        .map_err(identity_rejected)?;
+    Ok((
+        SessionScope::from_cert_bits(fields.scope),
+        Some(fields.not_before),
+        // Окно v2 принимается с допуском часов на обе границы; сессия живёт
+        // до той же границы, по которой её пустили.
+        Some(fields.not_after.saturating_add(CLOCK_SKEW_SECS)),
+        Some(AdmittedUserIdentity {
+            user_id: claim.user_id,
+            root_seq: state.seq,
+            cert_v2_device_id: Some(fields.device_id),
+            root_advanced,
+        }),
+    ))
+}
+
+/// Цепочка `user_id → корень`: доказательство хэшируется в `user_id`, его
+/// корень genesis — `identity_key` (фаза 1), цепочка продолжает кеш ноды.
+/// Возвращает состояние и признак «вход продвинул корень».
+fn admit_identity_chain(
+    identity_key: &UserId,
+    claim: &HelloUserIdentity,
+    identities: Option<&UserIdentityStore>,
+) -> Result<(crate::identity::KeyState, bool)> {
+    let proof = IdentityProof::from_bytes(&claim.identity_proof).map_err(identity_rejected)?;
+    let admitted = match identities {
+        Some(store) => store.admit_proof(identity_key, &claim.user_id, &proof),
+        None => {
+            let record = proof.genesis(&claim.user_id).map_err(identity_rejected)?;
+            if record.root.bytes() != identity_key {
+                return Err(identity_rejected(IdentityError::WrongUser));
+            }
+            proof
+                .verify(&claim.user_id)
+                .map(|state| ProofAdmission {
+                    state,
+                    advanced: false,
+                })
+                .map_err(AdmitError::from)
+        }
+    };
+    let state = admitted.map_err(|err| {
+        if let AdmitError::Storage(storage) = &err {
+            observability::observe_user_identity("storage");
+            return anyhow::anyhow!("user identity storage unavailable: {storage:#}");
+        }
+        if err.is_chain_conflict() {
+            // Откат, развилка или чужая связка: так выглядит предъявление
+            // старого (возможно, украденного) корня после ротации.
+            warn!(
+                user = %hex::encode(identity_key),
+                user_identity = %hex::encode(claim.user_id),
+                error = %err,
+                "user identity chain conflict: possible use of a rotated-out root"
+            );
+            observability::observe_user_identity("conflict");
+            anyhow::anyhow!("user identity chain conflict: {err}")
+        } else {
+            observability::observe_user_identity("rejected");
+            anyhow::anyhow!("user identity rejected: {err}")
+        }
+    })?;
+    observability::observe_user_identity(if state.state.seq == 0 {
+        "admitted"
+    } else {
+        "rotated"
+    });
+    Ok((state.state, state.advanced))
+}
+
+/// Клиент без полей 10.0, чей ключ аккаунта связан с уже повёрнутым ID:
+/// иначе украденный старый корень входил бы, просто не предъявив цепочку.
+fn refuse_legacy_login_after_rotation(
+    identity_key: &UserId,
+    identities: Option<&UserIdentityStore>,
+) -> Result<()> {
+    let Some(store) = identities else {
+        return Ok(());
+    };
+    if let Some(seq) = store.bound_root_seq(identity_key)?
+        && seq != 0
+    {
+        warn!(
+            user = %hex::encode(identity_key),
+            seq,
+            "login without the 10.0 identity refused: the account root was rotated"
+        );
+        observability::observe_user_identity("conflict");
+        bail!(
+            "user identity chain conflict: root was rotated, the 10.0 identity proof is required"
+        );
+    }
+    Ok(())
+}
+
+fn identity_rejected(err: IdentityError) -> anyhow::Error {
+    observability::observe_user_identity("rejected");
+    anyhow::anyhow!("user identity rejected: {err}")
 }
 
 /// Разобранный payload хендшейка с identity клиента (msg1 в IK, msg3 в XX).
@@ -1175,6 +1448,18 @@ pub struct ClientHello {
     /// `device_cert::verify`, а не разбор.
     pub device_cert: Option<crate::wire::DeviceCertificate>,
     pub role: SessionRole,
+    /// Поля 5–7 (идентификатор пользователя 10.0) как приехали; `None` —
+    /// клиент их не прислал.
+    pub user_identity: Option<HelloUserIdentity>,
+}
+
+/// Идентичность 10.0 из hello: заявка, которую проверяет
+/// `verify_client_identity`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelloUserIdentity {
+    pub user_id: [u8; USER_ID_LEN],
+    pub identity_proof: Vec<u8>,
+    pub device_cert_v2: Option<Vec<u8>>,
 }
 
 fn encode_client_hello(
@@ -1198,12 +1483,40 @@ pub fn decode_client_hello(bytes: &[u8]) -> Result<ClientHello> {
     let identity_key = to_fixed_32(&hello.identity_key, "client identity key")?;
     let device_id = crate::net::framing::decode_device_id(hello.device_id)?;
     let role = SessionRole::from_wire(hello.role)?;
+    let user_identity =
+        decode_user_identity(hello.user_id, hello.identity_proof, hello.device_cert_v2)?;
     Ok(ClientHello {
         identity_key,
         device_id,
         device_cert: hello.device_cert,
         role,
+        user_identity,
     })
+}
+
+/// Поля 5–7 hello. Пустой `user_id` — клиент без идентичности 10.0; тогда
+/// и остальные поля обязаны быть пустыми: доказательство или сертификат v2
+/// без ID — не тот клиент, за которого себя выдаёт, а не старый.
+fn decode_user_identity(
+    user_id: Vec<u8>,
+    identity_proof: Vec<u8>,
+    device_cert_v2: Vec<u8>,
+) -> Result<Option<HelloUserIdentity>> {
+    if user_id.is_empty() {
+        if !identity_proof.is_empty() || !device_cert_v2.is_empty() {
+            bail!("user identity rejected: identity fields without a user id");
+        }
+        return Ok(None);
+    }
+    let user_id = to_fixed_32(&user_id, "user identity rejected: user id")?;
+    if identity_proof.is_empty() {
+        bail!("user identity rejected: user id without an identity proof");
+    }
+    Ok(Some(HelloUserIdentity {
+        user_id,
+        identity_proof,
+        device_cert_v2: (!device_cert_v2.is_empty()).then_some(device_cert_v2),
+    }))
 }
 
 fn parse_hex_secret(raw: &str) -> Result<[u8; 32]> {
@@ -1660,6 +1973,217 @@ mod tests {
         server_conn.send_frame(b"hello client").await.unwrap();
         let echoed = client_conn.next_frame().await.unwrap().unwrap();
         assert_eq!(echoed.as_ref(), b"hello client");
+    }
+
+    /// Поля 5–7 hello: пустой `user_id` — старый клиент; доказательство или
+    /// сертификат v2 без ID и ID без доказательства — отказ разбора.
+    #[test]
+    fn user_identity_fields_are_parsed_strictly() {
+        let base = NoiseClientHello {
+            identity_key: vec![1u8; 32],
+            ..Default::default()
+        };
+        assert!(
+            decode_client_hello(&base.encode_to_vec())
+                .unwrap()
+                .user_identity
+                .is_none()
+        );
+        let full = NoiseClientHello {
+            user_id: vec![2; 32],
+            identity_proof: vec![3; 4],
+            device_cert_v2: vec![4; 5],
+            ..base.clone()
+        };
+        assert_eq!(
+            decode_client_hello(&full.encode_to_vec())
+                .unwrap()
+                .user_identity,
+            Some(HelloUserIdentity {
+                user_id: [2; 32],
+                identity_proof: vec![3; 4],
+                device_cert_v2: Some(vec![4; 5]),
+            })
+        );
+        for (label, hello) in [
+            (
+                "proof without a user id",
+                NoiseClientHello {
+                    identity_proof: vec![3],
+                    ..base.clone()
+                },
+            ),
+            (
+                "certificate without a user id",
+                NoiseClientHello {
+                    device_cert_v2: vec![4],
+                    ..base.clone()
+                },
+            ),
+            (
+                "user id without a proof",
+                NoiseClientHello {
+                    user_id: vec![2; 32],
+                    ..base.clone()
+                },
+            ),
+            (
+                "short user id",
+                NoiseClientHello {
+                    user_id: vec![2; 31],
+                    identity_proof: vec![3],
+                    ..base.clone()
+                },
+            ),
+        ] {
+            let err = decode_client_hello(&hello.encode_to_vec()).unwrap_err();
+            assert!(err.to_string().contains("user identity"), "{label}: {err}");
+        }
+    }
+
+    /// Hello клиента 10.0: ключ аккаунта, поля 5–7.
+    fn hello_v10(
+        chain: &crate::identity::test_support::TestChain,
+        device_id: Option<u32>,
+        device_cert_v2: Vec<u8>,
+    ) -> NoiseClientHello {
+        NoiseClientHello {
+            identity_key: chain.account().verifying_key().to_bytes().to_vec(),
+            device_id,
+            user_id: chain.user_id().to_vec(),
+            identity_proof: chain.proof_bytes(),
+            device_cert_v2,
+            ..Default::default()
+        }
+    }
+
+    /// Хендшейк с готовым hello против ноды без хранилища: что нода узнала,
+    /// или почему отказала.
+    async fn handshake_v10(
+        static_secret: [u8; 32],
+        hello: NoiseClientHello,
+    ) -> Result<NoiseSessionIdentity> {
+        let node = node();
+        let node_public = node.public();
+        let (server_stream, client_stream) = loopback().await;
+        let server = tokio::spawn(async move {
+            NoiseFramed::accept_with_user_identities(server_stream, &node, test_policy(), None)
+                .await
+        });
+        let _client = NoiseFramed::connect_with_hello(
+            client_stream,
+            &node_public,
+            &static_secret,
+            &hello,
+            TEST_TIMEOUT,
+            TEST_FRAME_MAX,
+        )
+        .await;
+        server.await.unwrap().map(|(_, identity)| identity)
+    }
+
+    #[tokio::test]
+    async fn user_id_chain_admits_the_account_key() {
+        use crate::identity::test_support::TestChain;
+        let chain = TestChain::new(21);
+        let static_secret = chain.account().to_scalar_bytes();
+        let identity = handshake_v10(static_secret, hello_v10(&chain, Some(1), Vec::new()))
+            .await
+            .unwrap();
+        assert_eq!(identity.user_id, chain.account().verifying_key().to_bytes());
+        assert_eq!(identity.scope, SessionScope::FULL);
+        assert_eq!(
+            identity.user_identity,
+            Some(AdmittedUserIdentity {
+                user_id: chain.user_id(),
+                root_seq: 0,
+                cert_v2_device_id: None,
+                root_advanced: false,
+            })
+        );
+
+        // Доказательство чужого аккаунта под своим ключом.
+        let stranger = TestChain::new(22);
+        let mut foreign = hello_v10(&stranger, Some(1), Vec::new());
+        foreign.identity_key = chain.account().verifying_key().to_bytes().to_vec();
+        let err = handshake_v10(static_secret, foreign).await.unwrap_err();
+        assert!(err.to_string().contains("wrong_user"), "{err}");
+
+        // После ротации без сертификата v2 не войти.
+        let mut rotated = TestChain::new(23);
+        rotated.rotate();
+        let err = handshake_v10(
+            rotated.account().to_scalar_bytes(),
+            hello_v10(&rotated, Some(1), Vec::new()),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("device certificate v2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn device_cert_v2_binds_the_session_static() {
+        use crate::identity::test_support::{CertSpec, TestChain};
+        let mut chain = TestChain::new(24);
+        chain.rotate();
+        let device_secret = [0x42; 32];
+        let device_public =
+            curve25519_dalek::MontgomeryPoint::mul_base_clamped(device_secret).to_bytes();
+        let now = unix_now_secs();
+        let cert = chain.cert(CertSpec {
+            scope: 1,
+            ..CertSpec::new(5, device_public, now, 3600)
+        });
+        let identity = handshake_v10(device_secret, hello_v10(&chain, Some(5), cert.clone()))
+            .await
+            .unwrap();
+        assert_eq!(identity.scope, SessionScope::from_cert_bits(1));
+        assert_eq!(identity.cert_not_before, Some(now));
+        assert_eq!(identity.cert_not_after, Some(now + 3600 + CLOCK_SKEW_SECS));
+        assert_eq!(
+            identity
+                .user_identity
+                .map(|admitted| (admitted.root_seq, admitted.cert_v2_device_id)),
+            Some((1, Some(5)))
+        );
+
+        for (label, static_secret, device_id, expected) in [
+            (
+                "another static",
+                [0x43; 32],
+                Some(5),
+                "authenticated noise static",
+            ),
+            ("another device", device_secret, Some(6), "another device"),
+            ("no device id", device_secret, None, "requires a device id"),
+        ] {
+            let err = handshake_v10(static_secret, hello_v10(&chain, device_id, cert.clone()))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(expected), "{label}: {err}");
+        }
+        // Сертификат v2 при выключенном делегированном входе.
+        let node = node();
+        let node_public = node.public();
+        let (server_stream, client_stream) = loopback().await;
+        let server = tokio::spawn(async move {
+            let policy = HandshakePolicy {
+                device_cert_max_ttl_secs: 0,
+                ..test_policy()
+            };
+            NoiseFramed::accept_with_user_identities(server_stream, &node, policy, None).await
+        });
+        let _client = NoiseFramed::connect_with_hello(
+            client_stream,
+            &node_public,
+            &device_secret,
+            &hello_v10(&chain, Some(5), cert),
+            TEST_TIMEOUT,
+            TEST_FRAME_MAX,
+        )
+        .await;
+        let err = server.await.unwrap().err().expect("refused");
+        assert!(err.to_string().contains("disabled"), "{err}");
     }
 
     /// Кадр крупнее одного Noise-сообщения обязан пережить нарезку и
