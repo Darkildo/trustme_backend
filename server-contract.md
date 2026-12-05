@@ -139,7 +139,7 @@ u32 LE длина логического кадра || тело кадра   ←
 | `ListQueues` | — | Перечислить свои очереди |
 | `SetQueueOnly` | `enabled: bool` | Включить или снять режим «только по очередям» своего аккаунта (§6.9) |
 | `SetAccountRecord` | `record: bytes` (≤ 4 КиБ), `expectedVersion: uint64` | Заменить запись аккаунта по CAS версии (§6.7) |
-| `RevokeDeviceCerts` | `deviceId: uint32`, `issuedBefore: uint64` | Отозвать сертификаты устройства своего аккаунта; только из сессии ключом аккаунта (§6.10) |
+| `RevokeDeviceCerts` | `deviceId: uint32`, `issuedBefore: uint64`, `signedRevocation: bytes` | Отозвать сертификаты устройства своего аккаунта; только из сессии ключом аккаунта (§6.10). Подписанный корнем отзыв 10.0 — из любой сессии того же ID ([docs/user-id.md](docs/user-id.md)) |
 | `BlobUploadInit` | `queueId(32)` или пусто, `size`, `sha256(32)`, `ttlSeconds`, `maxReleases`, `blobId(32)`, `deleteTokenHash(32)`, `requestId` | Начать загрузку файла (§6.11); только в сессии `BLOB` |
 | `BlobUploadChunk` | `blobId(32)`, `offset`, `data` | Кусок загрузки; только в сессии `BLOB` |
 | `BlobUploadCommit` | `blobId(32)`, `requestId` | Закончить загрузку; только в сессии `BLOB` |
@@ -1086,6 +1086,10 @@ id, **не меняя** срок, и `QueueAck` срока не несёт. Фа
 
 Метрика — `device_cert_revoked_reject_total{stage}`
 ([runbook-metrics.md](docs/runbook-metrics.md)).
+
+Подписанный корнем отзыв сертификатов v2 идентификатора 10.0
+(`signedRevocation`) описан в [docs/user-id.md](docs/user-id.md): поля
+выше при нём не читаются.
 
 ### 6.11. Хранилище файлов
 

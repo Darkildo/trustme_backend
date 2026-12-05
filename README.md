@@ -425,6 +425,8 @@ account- и device-scope), `queue_stats` (счётчики квот, перес�
   отчёта.
 - [docs/runbook-node-key.md](docs/runbook-node-key.md) — ключ ноды: бэкап,
   ротация, сигналы потери.
+- [docs/user-id.md](docs/user-id.md) — вход по идентификатору
+  пользователя trust_utils 10.0: что нода проверяет и хранит.
 - [docs/runbook-metrics.md](docs/runbook-metrics.md) — метрики и алерты.
 - [docs/runbook-failure-modes.md](docs/runbook-failure-modes.md) —
   поведение при отказе брокера, диска, часов, при рестарте и за NAT,
