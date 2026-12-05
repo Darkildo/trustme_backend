@@ -28,8 +28,9 @@ use crate::blob::{
 use crate::config::SharedServerConfig;
 use crate::domain::reject::SendRejectReason;
 use crate::net::conn::{
-    await_session_confirmation, instant_at_unix_secs, is_cert_revoked, is_connection_reset,
-    next_client_frame, refuse_revoked_cert, refuse_storage_unavailable, send_final_frame,
+    RevocationStores, await_session_confirmation, instant_at_unix_secs, is_cert_revoked,
+    is_connection_reset, next_client_frame, refuse_revoked_cert, refuse_storage_unavailable,
+    send_final_frame,
 };
 use crate::net::device_cert::SessionScope;
 use crate::net::framing::{
@@ -40,7 +41,6 @@ use crate::net::framing::{
 use crate::net::noise::{NodeIdentity, NoiseFramed, NoiseSessionIdentity, SessionRole};
 use crate::net::rate_limit::{AdmissionGuard, PingGate, SessionLimits, unix_now_secs};
 use crate::observability;
-use crate::state::cert_revocations::CertRevocationStore;
 use crate::state::registry::{ConnRegistry, DeviceId, UserId};
 use crate::wire::{self, QueueRejectReason, frame};
 
@@ -618,7 +618,7 @@ pub(crate) async fn serve(
     mut framed: NoiseFramed<TcpStream>,
     identity: NoiseSessionIdentity,
     registry: ConnRegistry,
-    cert_revocations: CertRevocationStore,
+    revocations: RevocationStores,
     ctx: BlobContext,
     server_config: SharedServerConfig,
     node: Arc<NodeIdentity>,
@@ -631,7 +631,13 @@ pub(crate) async fn serve(
     let cert_not_after = identity.cert_not_after;
 
     refuse_over_blob_limit(&mut framed, &registry, &ctx, &user_id).await?;
-    match is_cert_revoked(&cert_revocations, &user_id, device_id, cert_not_before) {
+    match is_cert_revoked(
+        &revocations,
+        &user_id,
+        device_id,
+        cert_not_before,
+        identity.user_identity.as_ref(),
+    ) {
         Ok(false) => {}
         Ok(true) => {
             return refuse_revoked_cert(&mut framed, &user_id, device_id, "handshake").await;
@@ -660,7 +666,13 @@ pub(crate) async fn serve(
     };
     let revocation = registration.revocation.clone();
     // Отзыв мог прийти между `AuthOk` и регистрацией (см. `handle_conn`).
-    match is_cert_revoked(&cert_revocations, &user_id, device_id, cert_not_before) {
+    match is_cert_revoked(
+        &revocations,
+        &user_id,
+        device_id,
+        cert_not_before,
+        identity.user_identity.as_ref(),
+    ) {
         Ok(false) if !revocation.is_revoked() => {}
         Ok(_) => return refuse_revoked_cert(&mut framed, &user_id, device_id, "confirm").await,
         Err(err) => return refuse_storage_unavailable(&mut framed, user_id, device_id, &err).await,

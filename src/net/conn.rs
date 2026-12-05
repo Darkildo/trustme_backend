@@ -22,12 +22,15 @@ use crate::net::framing::{
     encode_signed_server_config, max_send_body_len,
 };
 use crate::net::ice::{self, SharedIce};
-use crate::net::noise::{HandshakePolicy, NodeIdentity, NoiseFramed, SessionRole};
+use crate::net::noise::{
+    AdmittedUserIdentity, HandshakePolicy, NodeIdentity, NoiseFramed, SessionRole,
+};
 use crate::net::rate_limit::{AdmissionGuard, PingGate, SessionLimits, unix_now_secs};
 use crate::observability::{self, ConnectionMetricsGuard};
 use crate::push::PushScheduler;
 use crate::state::cert_revocations::{self, CertRevocationStore, RevocationError};
 use crate::state::queues::{AllocateParams, QueueError, derive_queue_id, queue_fingerprint};
+use crate::state::user_identity::UserIdentityStore;
 use crate::state::{
     push_tokens::{PushTokenStore, RegisterOutcome},
     registry::{ConnRegistry, DeviceId, OutboundFrame, SessionRevocation, UserId},
@@ -88,6 +91,11 @@ pub async fn handle_conn(
     // после первого открытия — это клон Arc.
     let queues = storage.queue_store()?;
     let cert_revocations = storage.cert_revocation_store()?;
+    let user_identities = storage.user_identity_store()?;
+    let revocation_stores = RevocationStores {
+        v1: cert_revocations.clone(),
+        v10: user_identities.clone(),
+    };
     // Снимок на сессию: эти возможности меняются только перезапуском. Сам
     // подписанный конфиг клиент получает из живого снапшота — с текущими
     // лимитами.
@@ -101,7 +109,14 @@ pub async fn handle_conn(
     // Адрес снимается до хендшейка: `accept` забирает сокет, а отказ
     // логируется здесь же.
     let peer = stream.peer_addr().ok();
-    let (mut framed, identity) = match NoiseFramed::accept(stream, &node, handshake_policy).await {
+    let (mut framed, identity) = match NoiseFramed::accept_with_user_identities(
+        stream,
+        &node,
+        handshake_policy,
+        Some(&user_identities),
+    )
+    .await
+    {
         Ok(established) => {
             observability::observe_handshake(
                 "ok",
@@ -139,6 +154,21 @@ pub async fn handle_conn(
     let scope = identity.scope;
     let cert_not_after = identity.cert_not_after;
     let cert_not_before = identity.cert_not_before;
+    let user_identity = identity.user_identity;
+
+    // Вход продвинул корень ID 10.0 (ротация): живые сессии этого ключа
+    // аккаунта открыты прежним корнем — им больше нечем доказать себя
+    // (`docs/user-id.md`). Сама эта сессия ещё не в реестре.
+    if let Some(admitted) = user_identity.filter(|admitted| admitted.root_advanced) {
+        let closed = registry.revoke_all(&user_id);
+        info!(
+            user = %hex::encode(user_id),
+            user_identity = %hex::encode(admitted.user_id),
+            root_seq = admitted.root_seq,
+            closed_sessions = closed,
+            "user id root rotated; sessions of the previous root closed"
+        );
+    }
 
     debug!(
         user = %hex::encode(user_id),
@@ -164,7 +194,7 @@ pub async fn handle_conn(
             framed,
             identity,
             registry,
-            cert_revocations,
+            revocation_stores,
             blob_ctx,
             shared_config,
             node,
@@ -181,7 +211,13 @@ pub async fn handle_conn(
     // Отзыв сертификата (§6.10 контракта): хендшейк состояния не читает,
     // поэтому проверка здесь, до `AuthOk`. Сессии ключом аккаунта не
     // читают ничего.
-    match is_cert_revoked(&cert_revocations, &user_id, device_id, cert_not_before) {
+    match is_cert_revoked(
+        &revocation_stores,
+        &user_id,
+        device_id,
+        cert_not_before,
+        user_identity.as_ref(),
+    ) {
         Ok(false) => {}
         Ok(true) => {
             return refuse_revoked_cert(&mut framed, &user_id, device_id, "handshake").await;
@@ -249,7 +285,13 @@ pub async fn handle_conn(
     // после регистрации, а `RevokeDeviceCerts` пишет отзыв до обхода
     // реестра: либо обход застанет эту сессию, либо эта проверка — отзыв.
     // Доставка, реплей и пуши к этому моменту ещё не тронуты.
-    match is_cert_revoked(&cert_revocations, &user_id, device_id, cert_not_before) {
+    match is_cert_revoked(
+        &revocation_stores,
+        &user_id,
+        device_id,
+        cert_not_before,
+        user_identity.as_ref(),
+    ) {
         Ok(false) if !revocation.is_revoked() => {}
         Ok(_) => {
             return close_revoked_session(
@@ -2230,21 +2272,47 @@ pub(crate) async fn refuse_storage_unavailable(
     bail!("storage unavailable")
 }
 
+/// Хранилища отзывов, с которыми сверяется делегированная сессия: отзывы
+/// v1 (`RevokeDeviceCerts` ключом аккаунта) и подписанные корнем отзывы
+/// идентификатора 10.0.
+#[derive(Clone)]
+pub(crate) struct RevocationStores {
+    pub(crate) v1: CertRevocationStore,
+    pub(crate) v10: UserIdentityStore,
+}
+
 /// Отозван ли сертификат делегированной сессии: есть отзыв устройства с
-/// `issued_before` позже `not_before` сертификата. Сессия ключом аккаунта
-/// (`cert_not_before = None`) хранилище не читает.
+/// `issued_before` позже `not_before` сертификата — v1 по ключу аккаунта и
+/// `device_id` (для сессий по сертификату v2 тоже: отзыв владельца ключом
+/// аккаунта сильнее), подписанный 10.0 — по `user_id`, корню и `device_id`
+/// сертификата v2. Сессия ключом аккаунта (`cert_not_before = None`)
+/// хранилище не читает.
 pub(crate) fn is_cert_revoked(
-    revocations: &CertRevocationStore,
+    revocations: &RevocationStores,
     user_id: &UserId,
     device_id: Option<DeviceId>,
     cert_not_before: Option<u64>,
+    user_identity: Option<&AdmittedUserIdentity>,
 ) -> Result<bool> {
     let (Some(not_before), Some(device_id)) = (cert_not_before, device_id) else {
         return Ok(false);
     };
-    Ok(revocations
+    if revocations
+        .v1
         .revoked_since(user_id, device_id)?
-        .is_some_and(|issued_before| not_before < issued_before))
+        .is_some_and(|issued_before| not_before < issued_before)
+    {
+        return Ok(true);
+    }
+    match user_identity.and_then(|admitted| Some((admitted, admitted.cert_v2_device_id?))) {
+        Some((admitted, cert_device)) => revocations.v10.is_revoked(
+            &admitted.user_id,
+            admitted.root_seq,
+            cert_device,
+            not_before,
+        ),
+        None => Ok(false),
+    }
 }
 
 /// Сертификат сессии отозван: `AuthError(403)` и закрытие. Код говорит
@@ -2606,6 +2674,10 @@ fn classify_handshake_error(message: &str) -> &'static str {
         "identity_mismatch"
     } else if message.contains("unknown session role") {
         "unknown_role"
+    } else if message.contains("user identity chain conflict") {
+        "user_identity_conflict"
+    } else if message.contains("user identity") {
+        "user_identity"
     } else {
         "rejected"
     }
@@ -2622,6 +2694,25 @@ pub(crate) fn is_connection_reset(err: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::config::{LimitsConfig, PushConfig, RetentionPolicy};
+
+    #[test]
+    fn user_identity_refusals_have_their_own_handshake_class() {
+        assert_eq!(
+            classify_handshake_error("user identity rejected: identity_wrong_user"),
+            "user_identity"
+        );
+        assert_eq!(
+            classify_handshake_error(
+                "user identity chain conflict: identity_rotation_out_of_order"
+            ),
+            "user_identity_conflict"
+        );
+        assert_eq!(
+            classify_handshake_error("noise handshake timed out"),
+            "timeout"
+        );
+        assert_eq!(classify_handshake_error("anything else"), "rejected");
+    }
     use crate::push::{MockTransport, NoopStatePersistence, PushScheduler};
     use std::sync::Arc;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};

@@ -78,6 +78,16 @@ impl AdmitError {
     }
 }
 
+/// Принятое доказательство.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProofAdmission {
+    /// Текущее состояние ключей после входа.
+    pub state: KeyState,
+    /// Вход продвинул корень дальше известного ноде (ротация): сессии,
+    /// открытые прежним корнем, пора закрыть.
+    pub advanced: bool,
+}
+
 /// Итог записи состояния одной попытки.
 enum Commit {
     Done,
@@ -152,7 +162,7 @@ impl UserIdentityStore {
         identity_key: &UserId,
         user_id: &UserIdV10,
         proof: &IdentityProof,
-    ) -> Result<KeyState, AdmitError> {
+    ) -> Result<ProofAdmission, AdmitError> {
         let record = proof.genesis(user_id)?;
         if record.root != RootKey::Ed25519(*identity_key) {
             return Err(IdentityError::WrongUser.into());
@@ -172,13 +182,14 @@ impl UserIdentityStore {
             };
             match self.commit(identity_key, &known, &state)? {
                 Commit::Done => {
-                    if known.as_ref().is_some_and(|known| state.seq > known.seq) {
+                    let advanced = state.seq > known.as_ref().map_or(0, |known| known.seq);
+                    if advanced {
                         // Отзывы прежнего корня больше ничего не закрывают:
                         // его сертификаты отозваны самой ротацией.
                         self.purge_revocations(user_id, |root_seq, _| root_seq < state.seq)
                             .map_err(AdmitError::Storage)?;
                     }
-                    return Ok(state);
+                    return Ok(ProofAdmission { state, advanced });
                 }
                 Commit::Raced => continue,
             }
@@ -408,9 +419,11 @@ mod tests {
         let chain = TestChain::new(1);
         let key = key_of(&chain);
         assert_eq!(store.bound_root_seq(&key).unwrap(), None);
-        let state = store
+        let admission = store
             .admit_proof(&key, &chain.user_id(), &chain.proof())
             .unwrap();
+        assert!(!admission.advanced);
+        let state = admission.state;
         assert_eq!(state, chain.state());
         assert_eq!(store.key_state(&chain.user_id()).unwrap(), Some(state));
         assert_eq!(store.bound_user_id(&key).unwrap(), Some(chain.user_id()));
@@ -483,10 +496,19 @@ mod tests {
             .unwrap()
             .unwrap();
         chain.rotate();
-        let rotated = store
+        let admission = store
             .admit_proof(&key, &chain.user_id(), &chain.proof())
             .unwrap();
+        assert!(admission.advanced);
+        let rotated = admission.state;
         assert_eq!(rotated.seq, 1);
+        // Повтор того же доказательства корень уже не двигает.
+        assert!(
+            !store
+                .admit_proof(&key, &chain.user_id(), &chain.proof())
+                .unwrap()
+                .advanced
+        );
         assert_eq!(store.bound_root_seq(&key).unwrap(), Some(1));
         // Отзыв genesis-корня удалён ротацией.
         assert!(store.revocations(&chain.user_id(), 0).unwrap().is_empty());
