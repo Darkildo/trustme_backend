@@ -202,6 +202,7 @@ fn main() -> Result<()> {
             device_id: 7,
             issued_before: 1_700_000_000,
             all: false,
+            ..Default::default()
         })),
     )?;
     write(
@@ -303,6 +304,7 @@ fn main() -> Result<()> {
                 device_id,
                 device_cert: None,
                 role: wire::SessionRole::Unspecified as i32,
+                ..Default::default()
             }
             .encode_to_vec(),
         )?;
@@ -342,6 +344,7 @@ fn main() -> Result<()> {
                     device_id: 7,
                 }),
                 role: wire::SessionRole::Unspecified as i32,
+                ..Default::default()
             }
             .encode_to_vec(),
         )?;

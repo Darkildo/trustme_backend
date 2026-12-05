@@ -278,6 +278,7 @@ async fn certificate_revocation_closes_a_blob_session() -> Result<()> {
                 device_id: 7,
                 issued_before: now,
                 all: false,
+                ..Default::default()
             },
         )))
         .await?;

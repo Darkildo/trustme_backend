@@ -1188,6 +1188,7 @@ fn encode_client_hello(
         device_id: crate::net::framing::encode_device_id(device_id),
         device_cert,
         role: role.to_wire(),
+        ..Default::default()
     }
     .encode_to_vec())
 }
@@ -1414,6 +1415,7 @@ mod tests {
             device_id: None,
             device_cert: None,
             role: 7,
+            ..Default::default()
         };
         let err = decode_client_hello(&hello.encode_to_vec()).unwrap_err();
         assert!(err.to_string().contains("unknown session role"), "{err}");

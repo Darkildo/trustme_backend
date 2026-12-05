@@ -215,6 +215,7 @@ fn every_payload_variant_roundtrips() {
             device_id: 7,
             issued_before: 1_700_000_000,
             all: true,
+            ..Default::default()
         }),
         frame::Payload::BlobUploadInit(BlobUploadInit {
             queue_id: vec![15u8; 32],
@@ -490,6 +491,7 @@ fn device_cert_revocation_wire_numbers_are_pinned() {
         device_id: 7,
         issued_before: 9,
         all: true,
+        ..Default::default()
     }));
     // Frame.payload = 22: ключ (22 << 3) | 2 = 178; device_id = 1,
     // issued_before = 2, all = 3.
@@ -516,6 +518,30 @@ fn device_cert_revocation_wire_numbers_are_pinned() {
     };
     // ServerConfig.supports_device_cert_revocation = 22: ключ 176.
     assert_eq!(config.encode_to_vec(), [0xb0, 0x01, 0x01]);
+}
+
+/// Номера полей идентификатора пользователя 10.0 (docs/user-id.md): клиент
+/// trust_utils 10.0 дописывает их к hello и к отзыву по этим номерам.
+#[test]
+fn user_id_10_wire_numbers_are_pinned() {
+    let hello = trust_message_tcp::wire::NoiseClientHello {
+        user_id: vec![1],
+        identity_proof: vec![2],
+        device_cert_v2: vec![3],
+        ..Default::default()
+    };
+    // user_id = 5 (ключ 0x2a), identity_proof = 6 (0x32), device_cert_v2 = 7 (0x3a).
+    assert_eq!(
+        hello.encode_to_vec(),
+        [0x2a, 0x01, 0x01, 0x32, 0x01, 0x02, 0x3a, 0x01, 0x03]
+    );
+
+    let revoke = RevokeDeviceCerts {
+        signed_revocation: vec![4],
+        ..RevokeDeviceCerts::default()
+    };
+    // RevokeDeviceCerts.signed_revocation = 4 (ключ 0x22).
+    assert_eq!(revoke.encode_to_vec(), [0x22, 0x01, 0x04]);
 }
 
 #[test]
