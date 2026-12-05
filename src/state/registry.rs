@@ -186,6 +186,15 @@ impl ConnRegistry {
         })
     }
 
+    /// Закрыть делегированные сессии пользователя на всех устройствах,
+    /// вошедшие по сертификату с `not_before < issued_before` (подписанный
+    /// отзыв 10.0 «все устройства»).
+    pub fn revoke_delegated_all_devices(&self, user: &UserId, issued_before: u64) -> usize {
+        self.revoke_where(user, |_, cert_not_before| {
+            cert_not_before.is_some_and(|not_before| not_before < issued_before)
+        })
+    }
+
     /// Закрыть все сессии пользователя, в том числе вошедшие ключом
     /// аккаунта: корень его ID 10.0 повёрнут, и прежний корень (ключ
     /// аккаунта, сертификаты, подписанные им) больше ничего не доказывает.

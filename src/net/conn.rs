@@ -14,6 +14,8 @@ use crate::domain::priority::MessagePriority;
 use crate::domain::push::PushPlatform;
 use crate::domain::reject::SendRejectReason;
 use crate::domain::wake::WakeHint;
+use crate::identity::Revocation;
+use crate::identity::device_cert::REVOKE_ALL_DEVICES;
 use crate::net::blob_session::{self, BlobContext, BlobPeer, is_blob_request};
 use crate::net::framing::{
     PROTO_VERSION, QueueListing, as_fixed_32, decode_device_id, decode_frame, encode_auth_error,
@@ -564,6 +566,9 @@ pub async fn handle_conn(
                       device_id: u32,
                       issued_before: u64,
                       all: bool,
+                      /// Отзыв 10.0, подписанный корнем; не пуст — поля
+                      /// выше не читаются.
+                      signed_revocation: Vec<u8>,
                   },
                   /// Кадр хранилища файлов: в сессии сообщений принимается
                   /// только `BlobStat` (server-contract.md §6.11).
@@ -629,6 +634,7 @@ pub async fn handle_conn(
                       device_id: cmd.device_id,
                       issued_before: cmd.issued_before,
                       all: cmd.all,
+                      signed_revocation: cmd.signed_revocation,
                   },
                   Some(payload) if is_blob_request(&payload) => ClientFrame::Blob(payload),
                   _ => ClientFrame::Ignore,
@@ -674,7 +680,11 @@ pub async fn handle_conn(
                   // Не бит, а вид сессии: отзывать сертификаты вправе только
                   // ключ аккаунта. Иначе украденный сертификат с битом
                   // QUEUES отзывал бы сертификаты других устройств владельца.
-                  ClientFrame::RevokeDeviceCerts { .. } if scope.is_delegated() => {
+                  // Подписанный корнем отзыв 10.0 самодостаточен: его
+                  // принимают от любой сессии того же ID.
+                  ClientFrame::RevokeDeviceCerts {
+                      signed_revocation, ..
+                  } if scope.is_delegated() && signed_revocation.is_empty() => {
                       Some(encode_queue_ack(false, None, WireQueueRejectReason::Forbidden))
                   }
                   _ => None,
@@ -1546,9 +1556,25 @@ pub async fn handle_conn(
                       framed.send_frame(&ack).await?;
                   }
                   ClientFrame::RevokeDeviceCerts {
+                      signed_revocation, ..
+                  } if !signed_revocation.is_empty() => {
+                      let ack = apply_signed_revocation(
+                          &user_identities,
+                          &registry,
+                          &push_tokens,
+                          &user_id,
+                          user_identity.as_ref(),
+                          &signed_revocation,
+                          unix_now_secs(),
+                          device_cert_max_ttl_secs,
+                      );
+                      framed.send_frame(&ack).await?;
+                  }
+                  ClientFrame::RevokeDeviceCerts {
                       device_id: revoked_device,
                       issued_before,
                       all,
+                      ..
                   } => {
                       let now = unix_now_secs();
                       let ack = match cert_revocations::validate(
@@ -2270,6 +2296,115 @@ pub(crate) async fn refuse_storage_unavailable(
     let err_frame = encode_auth_error(503, "storage unavailable");
     send_final_frame(framed, &err_frame).await?;
     bail!("storage unavailable")
+}
+
+/// Подписанный корнем отзыв 10.0 (`RevokeDeviceCerts.signed_revocation`,
+/// `docs/user-id.md`): проверить против текущего состояния ключей ID,
+/// записать и закрыть живые делегированные сессии, которые он закрывает.
+///
+/// Принимается от любой сессии того же ID (подпись самодостаточна): ID
+/// сессии — проверенный при входе или связанный с её ключом аккаунта.
+/// Ответ — `QueueAck`: чужой ID, неверная подпись, корень не текущий —
+/// `INVALID`, потолок — `LIMIT`, хранилище — `INTERNAL`.
+#[allow(clippy::too_many_arguments)]
+fn apply_signed_revocation(
+    user_identities: &UserIdentityStore,
+    registry: &ConnRegistry,
+    push_tokens: &PushTokenStore,
+    user_id: &UserId,
+    user_identity: Option<&AdmittedUserIdentity>,
+    bytes: &[u8],
+    now: u64,
+    max_ttl_secs: u64,
+) -> Vec<u8> {
+    let invalid = || encode_queue_ack(false, None, WireQueueRejectReason::Invalid);
+    let internal = |err: &anyhow::Error| {
+        warn!(
+            user = %hex::encode(user_id),
+            error = %err,
+            "failed to apply a signed device certificate revocation"
+        );
+        encode_queue_ack(false, None, WireQueueRejectReason::Internal)
+    };
+    let Ok(target) = Revocation::peek_user_id(bytes) else {
+        return invalid();
+    };
+    let session_user_id = match user_identity {
+        Some(admitted) => Some(admitted.user_id),
+        None => match user_identities.bound_user_id(user_id) {
+            Ok(bound) => bound,
+            Err(err) => return internal(&err),
+        },
+    };
+    if session_user_id != Some(target) {
+        debug!(
+            user = %hex::encode(user_id),
+            "signed revocation for a user id this session does not belong to"
+        );
+        return invalid();
+    }
+    let state = match user_identities.key_state(&target) {
+        Ok(Some(state)) => state,
+        Ok(None) => return invalid(),
+        Err(err) => return internal(&err),
+    };
+    let revocation = match Revocation::verify(bytes, &state) {
+        Ok(revocation) => revocation,
+        Err(err) => {
+            debug!(
+                user = %hex::encode(user_id),
+                error = %err,
+                "signed revocation rejected"
+            );
+            return invalid();
+        }
+    };
+    match user_identities.store_revocation(&revocation, now, max_ttl_secs) {
+        Ok(Ok(())) => {}
+        Ok(Err(RevocationError::Limit)) => {
+            return encode_queue_ack(false, None, WireQueueRejectReason::Limit);
+        }
+        Ok(Err(RevocationError::Invalid)) => return invalid(),
+        Err(err) => return internal(&err),
+    }
+    // Отзыв уже записан: сессия, которая зарегистрируется после обхода,
+    // увидит его своей проверкой. Живые сессии адресуются ключом аккаунта
+    // (фаза 1) и `device_id` hello (u16).
+    let device = DeviceId::try_from(revocation.device_id).ok();
+    let closed = if revocation.device_id == REVOKE_ALL_DEVICES {
+        registry.revoke_delegated_all_devices(user_id, revocation.issued_before)
+    } else if let Some(device) = device {
+        registry.revoke_delegated(user_id, device, revocation.issued_before)
+    } else {
+        0
+    };
+    // Пуш-токены отозванного устройства уходят, как при отзыве v1. Отзыв
+    // «все устройства» токены не трогает: они общие с сессиями ключом
+    // аккаунта, которых отзыв не касается.
+    let tokens_removed = match device {
+        Some(device) if revocation.device_id != REVOKE_ALL_DEVICES => push_tokens
+            .remove_all(user_id, device)
+            .unwrap_or_else(|err| {
+                warn!(
+                    user = %hex::encode(user_id),
+                    revoked_device_id = device,
+                    error = %err,
+                    "failed to remove push tokens of a revoked device"
+                );
+                false
+            }),
+        _ => false,
+    };
+    info!(
+        user = %hex::encode(user_id),
+        user_identity = %hex::encode(revocation.user_id),
+        root_seq = revocation.root_seq,
+        revoked_device_id = revocation.device_id,
+        closed_sessions = closed,
+        tokens_removed,
+        "signed device certificate revocation applied"
+    );
+    encode_queue_ack(true, None, WireQueueRejectReason::Unspecified)
 }
 
 /// Хранилища отзывов, с которыми сверяется делегированная сессия: отзывы

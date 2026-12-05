@@ -27,6 +27,7 @@ use trust_message_tcp::wire::{self, Frame, QueueRejectReason, frame};
 const DAY: u64 = 24 * 3600;
 const DEVICE: u16 = 3;
 const SCOPE_SEND: u32 = wire::DeviceCertScope::Send as u32;
+const ALL_DEVICES: u32 = u32::MAX;
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("vectors/user_id_10.json")).unwrap()
@@ -138,6 +139,25 @@ fn cert_v2(
     body
 }
 
+/// Подписанный отзыв (`USER_ID_10.md` §5.2).
+fn revocation(
+    root: &Root<'_>,
+    user_id: &[u8],
+    root_seq: u32,
+    device_id: u32,
+    issued_before: u64,
+) -> Vec<u8> {
+    let mut body = vec![0x01, 0x00, 0x01];
+    body.extend_from_slice(user_id);
+    body.extend_from_slice(&root_seq.to_be_bytes());
+    body.extend_from_slice(&device_id.to_be_bytes());
+    body.extend_from_slice(&issued_before.to_be_bytes());
+    body.extend_from_slice(&0i64.to_be_bytes());
+    let signature = root.sign(b"TM-DEVREV-v1", &body);
+    body.extend_from_slice(&signature);
+    body
+}
+
 /// Hello с полями 5–7 и статиком `static_secret`. Сессия подтверждается,
 /// если нода её пустила; иначе соединение закрыто или не открылось.
 async fn connect_with(
@@ -232,6 +252,24 @@ async fn expect_closed(conn: &mut Conn) -> Result<()> {
             }
             other => bail!("expected the session to be closed, got {other:?}"),
         },
+    }
+}
+
+async fn signed_revoke(conn: &mut Conn, bytes: Vec<u8>) -> Result<wire::QueueAck> {
+    conn.send_frame(
+        &Frame {
+            proto_version: 1,
+            payload: Some(frame::Payload::RevokeDeviceCerts(wire::RevokeDeviceCerts {
+                signed_revocation: bytes,
+                ..Default::default()
+            })),
+        }
+        .encode_to_vec(),
+    )
+    .await?;
+    match decode(&next_frame(conn).await?)? {
+        frame::Payload::QueueAck(ack) => Ok(ack),
+        other => bail!("expected QueueAck, got {other:?}"),
     }
 }
 
@@ -573,5 +611,145 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
         &stranger,
     )
     .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
+    let server = spawn_server("user_id_revocation", LimitsConfig::default()).await?;
+    let account = account();
+    let root = Root::Ed25519(&account.key);
+    let device = device_key();
+    let now = unix_now_secs();
+    let cert = || {
+        cert_v2(
+            &root,
+            &account.user_id,
+            0,
+            u32::from(DEVICE),
+            &device.public,
+            SCOPE_SEND,
+            now - 10,
+            now + DAY,
+        )
+    };
+    let login = || {
+        device_login(
+            &server,
+            &account,
+            &account.genesis_proof,
+            &device.secret,
+            DEVICE,
+            cert(),
+        )
+    };
+    let mut delegated = expect_ok(login().await, &account.key).await?;
+
+    // Подписанный отзыв принимает и делегированная сессия того же ID.
+    let second = device_key();
+    let mut sibling = expect_ok(
+        device_login(
+            &server,
+            &account,
+            &account.genesis_proof,
+            &second.secret,
+            DEVICE + 1,
+            cert_v2(
+                &root,
+                &account.user_id,
+                0,
+                u32::from(DEVICE + 1),
+                &second.public,
+                SCOPE_SEND,
+                now,
+                now + DAY,
+            ),
+        )
+        .await,
+        &account.key,
+    )
+    .await?;
+
+    // Чужой ID, испорченная подпись — INVALID.
+    let stranger = random_identity();
+    let foreign = revocation(
+        &Root::Ed25519(&stranger),
+        &[7; 32],
+        0,
+        u32::from(DEVICE),
+        now,
+    );
+    let ack = signed_revoke(&mut sibling, foreign).await?;
+    assert_eq!(
+        (ack.ok, ack.reason),
+        (false, QueueRejectReason::Invalid as i32)
+    );
+    let mut tampered = revocation(&root, &account.user_id, 0, u32::from(DEVICE), now);
+    tampered[1 + 2 + 32 + 4 + 4 + 7] ^= 1;
+    let ack = signed_revoke(&mut sibling, tampered).await?;
+    assert_eq!(
+        (ack.ok, ack.reason),
+        (false, QueueRejectReason::Invalid as i32)
+    );
+
+    let ack = signed_revoke(
+        &mut sibling,
+        revocation(&root, &account.user_id, 0, u32::from(DEVICE), now),
+    )
+    .await?;
+    assert!(ack.ok, "signed revocation refused: {ack:?}");
+    expect_closed(&mut delegated).await?;
+    assert_refused(login().await, "revoked device").await;
+    // Перевыпуск с not_before ≥ issued_before снова действует.
+    let reissued = cert_v2(
+        &root,
+        &account.user_id,
+        0,
+        u32::from(DEVICE),
+        &device.public,
+        SCOPE_SEND,
+        now,
+        now + DAY,
+    );
+    expect_ok(
+        device_login(
+            &server,
+            &account,
+            &account.genesis_proof,
+            &device.secret,
+            DEVICE,
+            reissued,
+        )
+        .await,
+        &account.key,
+    )
+    .await?;
+
+    // Отзыв всех устройств из сессии ключом аккаунта закрывает остальные
+    // делегированные сессии; саму сессию аккаунта он не касается.
+    let mut owner = expect_ok(
+        account_login(
+            &server,
+            &account.key,
+            &account.user_id,
+            &account.genesis_proof,
+        )
+        .await,
+        &account.key,
+    )
+    .await?;
+    let ack = signed_revoke(
+        &mut owner,
+        revocation(&root, &account.user_id, 0, ALL_DEVICES, now + 1),
+    )
+    .await?;
+    assert!(ack.ok, "revocation of all devices refused: {ack:?}");
+    expect_closed(&mut sibling).await?;
+    assert_refused(login().await, "all devices revoked").await;
+    owner.send_frame(&common::encode_ping()).await?;
+    assert!(matches!(
+        decode(&next_frame(&mut owner).await?)?,
+        frame::Payload::Pong(_)
+    ));
     Ok(())
 }
