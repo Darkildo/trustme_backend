@@ -158,14 +158,27 @@ pub async fn handle_conn(
     let cert_not_before = identity.cert_not_before;
     let user_identity = identity.user_identity;
 
-    // Вход продвинул корень ID 10.0 (ротация): живые сессии этого ключа
-    // аккаунта открыты прежним корнем — им больше нечем доказать себя
-    // (`docs/user-id.md`). Сама эта сессия ещё не в реестре.
+    // Вход продвинул корень ID 10.0 (ротация): живые сессии этого ID
+    // открыты прежним корнем — им больше нечем доказать себя
+    // (`docs/user-id.md`). Сама эта сессия ещё не в реестре. Сессии без ID
+    // 10.0 ключа аккаунта (адрес — сам ключ) закрываются, только если ключ
+    // связан с этим ID: связку пишет лишь вход, доказавший владение ключом,
+    // а корень genesis чужой цепочки может оказаться чьим угодно ключом.
     if let Some(admitted) = user_identity.filter(|admitted| admitted.root_advanced) {
-        let closed = registry.revoke_all(&user_id);
+        let mut closed = registry.revoke_all(&user_id);
+        match user_identities.bound_user_id(&admitted.genesis_key) {
+            Ok(Some(bound)) if bound == admitted.user_id => {
+                closed += registry.revoke_all(&admitted.genesis_key);
+            }
+            Ok(_) => {}
+            Err(err) => warn!(
+                user = %hex::encode(user_id),
+                error = %err,
+                "failed to read the account key binding of a rotated user id"
+            ),
+        }
         info!(
             user = %hex::encode(user_id),
-            user_identity = %hex::encode(admitted.user_id),
             root_seq = admitted.root_seq,
             closed_sessions = closed,
             "user id root rotated; sessions of the previous root closed"
@@ -174,6 +187,7 @@ pub async fn handle_conn(
 
     debug!(
         user = %hex::encode(user_id),
+        identity_key = %hex::encode(identity.identity_key),
         ?device_id,
         protocol_version,
         pattern = identity.pattern.as_metric_label(),
@@ -2302,10 +2316,11 @@ pub(crate) async fn refuse_storage_unavailable(
 /// `docs/user-id.md`): проверить против текущего состояния ключей ID,
 /// записать и закрыть живые делегированные сессии, которые он закрывает.
 ///
-/// Принимается от любой сессии того же ID (подпись самодостаточна): ID
-/// сессии — проверенный при входе или связанный с её ключом аккаунта.
-/// Ответ — `QueueAck`: чужой ID, неверная подпись, корень не текущий —
-/// `INVALID`, потолок — `LIMIT`, хранилище — `INTERNAL`.
+/// Принимается от любой сессии того же ID (подпись самодостаточна), в том
+/// числе делегированной. Сессия без идентичности 10.0 адресована ключом
+/// аккаунта, а не ID: от неё — `INVALID`. Ответ — `QueueAck`: чужой ID,
+/// неверная подпись, корень не текущий — `INVALID`, потолок — `LIMIT`,
+/// хранилище — `INTERNAL`.
 #[allow(clippy::too_many_arguments)]
 fn apply_signed_revocation(
     user_identities: &UserIdentityStore,
@@ -2329,14 +2344,9 @@ fn apply_signed_revocation(
     let Ok(target) = Revocation::peek_user_id(bytes) else {
         return invalid();
     };
-    let session_user_id = match user_identity {
-        Some(admitted) => Some(admitted.user_id),
-        None => match user_identities.bound_user_id(user_id) {
-            Ok(bound) => bound,
-            Err(err) => return internal(&err),
-        },
-    };
-    if session_user_id != Some(target) {
+    // Адрес сессии 10.0 — её ID: живые сессии и пуш-токены ниже ищутся
+    // по нему же.
+    if user_identity.map(|admitted| admitted.user_id) != Some(target) || &target != user_id {
         debug!(
             user = %hex::encode(user_id),
             "signed revocation for a user id this session does not belong to"
@@ -2368,8 +2378,8 @@ fn apply_signed_revocation(
         Err(err) => return internal(&err),
     }
     // Отзыв уже записан: сессия, которая зарегистрируется после обхода,
-    // увидит его своей проверкой. Живые сессии адресуются ключом аккаунта
-    // (фаза 1) и `device_id` hello (u16).
+    // увидит его своей проверкой. Живые сессии адресуются ID и `device_id`
+    // hello (u16).
     let device = DeviceId::try_from(revocation.device_id).ok();
     let closed = if revocation.device_id == REVOKE_ALL_DEVICES {
         registry.revoke_delegated_all_devices(user_id, revocation.issued_before)
@@ -2417,10 +2427,10 @@ pub(crate) struct RevocationStores {
 }
 
 /// Отозван ли сертификат делегированной сессии: есть отзыв устройства с
-/// `issued_before` позже `not_before` сертификата — v1 по ключу аккаунта и
-/// `device_id` (для сессий по сертификату v2 тоже: отзыв владельца ключом
-/// аккаунта сильнее), подписанный 10.0 — по `user_id`, корню и `device_id`
-/// сертификата v2. Сессия ключом аккаунта (`cert_not_before = None`)
+/// `issued_before` позже `not_before` сертификата — v1 по адресу сессии и
+/// `device_id` (для сессий по сертификату v2 тоже: отзыв владельца из
+/// сессии ключом аккаунта сильнее), подписанный 10.0 — по `user_id`, корню
+/// и `device_id` сертификата v2. Сессия ключом аккаунта (`cert_not_before = None`)
 /// хранилище не читает.
 pub(crate) fn is_cert_revoked(
     revocations: &RevocationStores,

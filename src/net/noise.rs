@@ -4,18 +4,26 @@
 //! # Аутентификация клиента
 //!
 //! Identity клиента доказывается самим транспортом: статический ключ Noise
-//! **и есть** `user_id`. Внешнего issuer'а токенов нет — в
-//! permissionless-сети он был бы единой точкой доверия и отказа.
+//! связан с адресом сессии либо детерминированно, либо подписью. Внешнего
+//! issuer'а токенов нет — в permissionless-сети он был бы единой точкой
+//! доверия и отказа.
 //!
 //! # Ключевой материал
 //!
-//! `user_id` остаётся 32-байтовым Ed25519 public key (на нём держится вся
-//! адресация: ключи sled, реестр сессий, subject'ы JetStream, push-токены).
-//! Noise работает на X25519, поэтому статик выводится birational-отображением
-//! Ed25519 → Montgomery — та же операция, что `crypto_sign_ed25519_pk_to_
-//! curve25519` в libsodium. Клиент кладёт свой Ed25519 pk в payload
-//! хендшейка, нода сверяет его конверсию с аутентифицированным
-//! `remote_static`: подменить чужой `user_id` нельзя, не владея его секретом.
+//! Адрес сессии (`user_id`: ключи sled, реестр сессий, subject'ы
+//! JetStream, push-токены) — непрозрачные 32 байта:
+//!
+//! - у клиента 10.0 — идентификатор пользователя (хэш записи корня,
+//!   `docs/user-id.md`), он переживает ротацию корня;
+//! - у клиента без идентичности 10.0 — его Ed25519-ключ аккаунта, как раньше.
+//!
+//! Noise работает на X25519, поэтому статик входа ключом аккаунта выводится
+//! birational-отображением Ed25519 → Montgomery — та же операция, что
+//! `crypto_sign_ed25519_pk_to_curve25519` в libsodium. Клиент кладёт свой
+//! Ed25519 pk в payload хендшейка, нода сверяет его конверсию с
+//! аутентифицированным `remote_static`: подменить чужой ключ нельзя, не
+//! владея его секретом. Делегированный вход берёт статик из сертификата
+//! устройства, подписанного ключом аккаунта (v1) или корнем ID (v2).
 //!
 //! # Формат на проводе
 //!
@@ -53,13 +61,13 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
 use crate::identity::device_cert::CLOCK_SKEW_SECS;
-use crate::identity::{DeviceCertV2, IdentityError, IdentityProof, USER_ID_LEN};
+use crate::identity::{DeviceCertV2, IdentityError, IdentityProof, RootKey, USER_ID_LEN};
 use crate::net::device_cert::{self, SessionScope};
 use crate::net::framing::PROTO_VERSION;
 use crate::net::rate_limit::unix_now_secs;
 use crate::observability;
 use crate::state::registry::{DeviceId, UserId};
-use crate::state::user_identity::{AdmitError, ProofAdmission, UserIdentityStore};
+use crate::state::user_identity::{AdmitError, PendingProof, UserIdentityStore};
 use crate::wire::NoiseClientHello;
 
 /// Магия в начале соединения; входит в prologue хендшейка. В little-endian
@@ -408,7 +416,13 @@ impl SessionRole {
 /// аутентифицированным статиком — это не заявка, а доказанная identity.
 #[derive(Clone, Copy, Debug)]
 pub struct NoiseSessionIdentity {
+    /// Адрес сессии: `user_id` 10.0, если клиент предъявил идентичность,
+    /// иначе ключ аккаунта (`identity_key`).
     pub user_id: UserId,
+    /// `identity_key` hello: ключ аккаунта, а после ротации корня — ключ
+    /// подписи устройства из сертификата v2. Адресом не служит у клиента
+    /// 10.0; нужен логам.
+    pub identity_key: [u8; 32],
     pub device_id: Option<DeviceId>,
     pub protocol_version: u16,
     /// Каким паттерном пришёл клиент. Различие видно в логах и метриках:
@@ -428,8 +442,7 @@ pub struct NoiseSessionIdentity {
     /// Роль сессии из hello.
     pub role: SessionRole,
     /// Идентификатор пользователя 10.0, если клиент его предъявил и цепочка
-    /// проверена. Адрес сессии в фазе 1 — по-прежнему `user_id` выше
-    /// (ключ аккаунта).
+    /// проверена; тогда он же и адрес `user_id` выше.
     pub user_identity: Option<AdmittedUserIdentity>,
 }
 
@@ -445,8 +458,12 @@ pub struct AdmittedUserIdentity {
     /// подписанными отзывами.
     pub cert_v2_device_id: Option<u32>,
     /// Этот вход продвинул корень ID дальше известного ноде (ротация):
-    /// живые сессии того же ключа аккаунта открыты прежним корнем.
+    /// живые сессии этого ID открыты прежним корнем.
     pub root_advanced: bool,
+    /// Корень genesis цепочки (Ed25519-ключ аккаунта, из которого выведен
+    /// ID). При ротации закрываются и сессии без ID 10.0 этого ключа, если
+    /// он связан с ID.
+    pub genesis_key: [u8; 32],
 }
 
 /// Кадровый транспорт поверх установленной Noise-сессии: «прочитать кадр /
@@ -1165,23 +1182,25 @@ where
     Ok(())
 }
 
-/// Сверить заявленный Ed25519 `user_id` с аутентифицированным статиком.
+/// Сверить заявку клиента с аутентифицированным статиком и вывести адрес
+/// сессии.
 ///
 /// Именно здесь identity перестаёт быть заявкой: `remote_static` доказан
-/// DH-операцией хендшейка, а конверсия Ed25519 → Montgomery детерминирована,
-/// поэтому подставить чужой `user_id` можно только владея его секретом.
+/// DH-операцией хендшейка, а всё, что связывает его с адресом, — либо
+/// детерминированная конверсия ключа аккаунта, либо подпись.
 ///
-/// Делегированный вход меняет одно звено цепочки: статик сверяется с ключом
-/// из сертификата, а связь сертификата с `user_id` доказывает подпись
-/// аккаунта. Пути не комбинируются: если сертификат есть, он проверяется
-/// целиком, и отката к прямой сверке при неудаче нет — иначе это был бы
-/// оракул.
+/// Два вида входа (`docs/user-id.md`):
 ///
-/// Идентификатор пользователя 10.0 (`docs/user-id.md`), если клиент его
-/// предъявил, проверяется здесь же: цепочка `user_id → корень → сертификат
-/// v2 → статик`. Сертификат v2 заменяет собой v1; без него вход ключом
-/// аккаунта возможен, только пока корень не повёрнут. Клиент без полей 10.0
-/// входит как прежде, если его ключ не связан с уже повёрнутым ID.
+/// - **с идентичностью 10.0** (поля 5–6 hello): адрес — `user_id` (фаза 2).
+///   Цепочка `user_id → корень → сертификат v2 → статик` либо, без
+///   сертификата v2, `user_id → корень genesis = identity_key → статик`
+///   (или сертификат v1 этого ключа) — только пока корень не повёрнут;
+/// - **без неё** (клиент 9.x): адрес — `identity_key`, как до 10.0. Ключ,
+///   связанный с уже повёрнутым ID, так не войдёт: иначе старый корень
+///   обходил бы ротацию.
+///
+/// Пути не комбинируются: если сертификат есть, он проверяется целиком, и
+/// отката к прямой сверке при неудаче нет — иначе это был бы оракул.
 fn verify_client_identity(
     handshake: &HandshakeState,
     hello: ClientHello,
@@ -1196,95 +1215,56 @@ fn verify_client_identity(
         .ok_or_else(|| anyhow::anyhow!("noise handshake produced no remote static key"))?;
     let remote_static = to_fixed_32(remote_static, "remote static key")?;
 
-    let cert_v2 = hello
-        .user_identity
-        .as_ref()
-        .and_then(|claim| claim.device_cert_v2.as_deref());
-    let (scope, cert_not_before, cert_not_after, user_identity) = match (
-        cert_v2,
-        &hello.user_identity,
-    ) {
-        (Some(cert_bytes), Some(claim)) => verify_device_cert_v2(
-            &hello,
-            claim,
-            cert_bytes,
-            &remote_static,
-            now_secs,
-            device_cert_max_ttl_secs,
-            identities,
-        )?,
-        _ => {
-            let (scope, cert_not_before, cert_not_after) = match &hello.device_cert {
-                None => {
-                    let verifying = VerifyingKey::from_bytes(&hello.identity_key)
-                        .context("client identity key is not a valid ed25519 public key")?;
-                    // Ключ малого порядка конвертируется в X25519-точку малого
-                    // порядка, и DH с ней даёт константу, которую посчитает кто
-                    // угодно: snow нулевой DH-выход не отвергает, поэтому без этой
-                    // проверки сессию от имени такого `user_id` открыл бы любой, не
-                    // владея ни одним секретом.
-                    if verifying.is_weak() {
-                        bail!("client identity key has small order");
-                    }
-                    let derived = verifying.to_montgomery().to_bytes();
-                    if derived != remote_static {
-                        bail!(
-                            "client identity key does not match the authenticated noise static key"
-                        );
-                    }
-                    (SessionScope::FULL, None, None)
-                }
-                Some(cert) => {
-                    let verified = device_cert::verify(
-                        &hello.identity_key,
-                        hello.device_id,
-                        cert,
-                        now_secs,
-                        device_cert_max_ttl_secs,
-                    )?;
-                    if verified.transport_key != remote_static {
-                        bail!(
-                            "device certificate does not match the authenticated noise static key"
-                        );
-                    }
-                    (
-                        verified.scope,
-                        Some(verified.not_before),
-                        Some(verified.not_after),
-                    )
-                }
+    let (user_id, grant) = match &hello.user_identity {
+        None => {
+            let (scope, cert_not_before, cert_not_after) =
+                verify_account_key(&hello, &remote_static, now_secs, device_cert_max_ttl_secs)?;
+            refuse_legacy_login_after_rotation(&hello.identity_key, identities)?;
+            (
+                hello.identity_key,
+                (scope, cert_not_before, cert_not_after, None),
+            )
+        }
+        Some(claim) => {
+            let proof =
+                IdentityProof::from_bytes(&claim.identity_proof).map_err(identity_rejected)?;
+            // Корень genesis в 10.0 — всегда Ed25519 (разбор записи иначе
+            // отказывает); это ключ аккаунта, из которого выведен ID.
+            let genesis = proof.genesis(&claim.user_id).map_err(identity_rejected)?;
+            let RootKey::Ed25519(genesis_key) = genesis.root else {
+                return Err(identity_rejected(IdentityError::WrongUser));
             };
-            // Без сертификата v2 ключ аккаунта (или v1, подписанный им) —
-            // это корень genesis: такой вход возможен только при `seq = 0`.
-            let user_identity = match &hello.user_identity {
-                Some(claim) => {
-                    let (state, root_advanced) =
-                        admit_identity_chain(&hello.identity_key, claim, identities)?;
-                    if state.seq != 0 {
-                        bail!(
-                            "user identity rejected: root was rotated (seq {}), login requires a \
-                             device certificate v2",
-                            state.seq
-                        );
-                    }
-                    Some(AdmittedUserIdentity {
-                        user_id: claim.user_id,
-                        root_seq: state.seq,
-                        cert_v2_device_id: None,
-                        root_advanced,
-                    })
-                }
-                None => {
-                    refuse_legacy_login_after_rotation(&hello.identity_key, identities)?;
-                    None
-                }
+            let grant = match claim.device_cert_v2.as_deref() {
+                Some(cert_bytes) => verify_device_cert_v2(
+                    &hello,
+                    claim,
+                    &proof,
+                    &genesis_key,
+                    cert_bytes,
+                    &remote_static,
+                    now_secs,
+                    device_cert_max_ttl_secs,
+                    identities,
+                )?,
+                None => verify_genesis_login(
+                    &hello,
+                    claim,
+                    &proof,
+                    &genesis_key,
+                    &remote_static,
+                    now_secs,
+                    device_cert_max_ttl_secs,
+                    identities,
+                )?,
             };
-            (scope, cert_not_before, cert_not_after, user_identity)
+            (claim.user_id, grant)
         }
     };
+    let (scope, cert_not_before, cert_not_after, user_identity) = grant;
 
     Ok(NoiseSessionIdentity {
-        user_id: hello.identity_key,
+        user_id,
+        identity_key: hello.identity_key,
         device_id: hello.device_id,
         protocol_version,
         pattern,
@@ -1296,7 +1276,53 @@ fn verify_client_identity(
     })
 }
 
-/// Права и окно сессии из проверенного сертификата.
+/// Вход ключом аккаунта `identity_key`: статик — его X25519-образ, либо
+/// сертификат v1, подписанный им. Возвращает права и окно сессии.
+fn verify_account_key(
+    hello: &ClientHello,
+    remote_static: &[u8; 32],
+    now_secs: u64,
+    device_cert_max_ttl_secs: u64,
+) -> Result<(SessionScope, Option<u64>, Option<u64>)> {
+    match &hello.device_cert {
+        None => {
+            let verifying = VerifyingKey::from_bytes(&hello.identity_key)
+                .context("client identity key is not a valid ed25519 public key")?;
+            // Ключ малого порядка конвертируется в X25519-точку малого
+            // порядка, и DH с ней даёт константу, которую посчитает кто
+            // угодно: snow нулевой DH-выход не отвергает, поэтому без этой
+            // проверки сессию от имени такого ключа открыл бы любой, не
+            // владея ни одним секретом.
+            if verifying.is_weak() {
+                bail!("client identity key has small order");
+            }
+            let derived = verifying.to_montgomery().to_bytes();
+            if &derived != remote_static {
+                bail!("client identity key does not match the authenticated noise static key");
+            }
+            Ok((SessionScope::FULL, None, None))
+        }
+        Some(cert) => {
+            let verified = device_cert::verify(
+                &hello.identity_key,
+                hello.device_id,
+                cert,
+                now_secs,
+                device_cert_max_ttl_secs,
+            )?;
+            if &verified.transport_key != remote_static {
+                bail!("device certificate does not match the authenticated noise static key");
+            }
+            Ok((
+                verified.scope,
+                Some(verified.not_before),
+                Some(verified.not_after),
+            ))
+        }
+    }
+}
+
+/// Права, окно и идентичность 10.0 проверенной сессии.
 type SessionGrant = (
     SessionScope,
     Option<u64>,
@@ -1304,13 +1330,66 @@ type SessionGrant = (
     Option<AdmittedUserIdentity>,
 );
 
+/// Вход 10.0 без сертификата v2: `identity_key` — корень genesis цепочки,
+/// владение им доказано статиком (или сертификатом v1), корень не повёрнут.
+/// Ключ аккаунта связывается с ID: после ротации вход этим ключом без ID
+/// закрыт.
+#[allow(clippy::too_many_arguments)]
+fn verify_genesis_login(
+    hello: &ClientHello,
+    claim: &HelloUserIdentity,
+    proof: &IdentityProof,
+    genesis_key: &UserId,
+    remote_static: &[u8; 32],
+    now_secs: u64,
+    device_cert_max_ttl_secs: u64,
+    identities: Option<&UserIdentityStore>,
+) -> Result<SessionGrant> {
+    if &hello.identity_key != genesis_key {
+        return Err(identity_rejected(IdentityError::WrongUser));
+    }
+    let (scope, cert_not_before, cert_not_after) =
+        verify_account_key(hello, remote_static, now_secs, device_cert_max_ttl_secs)?;
+    refuse_foreign_binding(claim, genesis_key, identities)?;
+    let pending = check_identity_chain(claim, proof, identities)?;
+    let seq = pending.state().seq;
+    if seq != 0 {
+        observability::observe_user_identity("rejected");
+        bail!(
+            "user identity rejected: root was rotated (seq {seq}), login requires a device \
+             certificate v2"
+        );
+    }
+    let root_advanced = commit_identity_chain(claim, proof, pending, identities)?;
+    bind_genesis_key(claim, genesis_key, identities)?;
+    Ok((
+        scope,
+        cert_not_before,
+        cert_not_after,
+        Some(AdmittedUserIdentity {
+            user_id: claim.user_id,
+            root_seq: 0,
+            cert_v2_device_id: None,
+            root_advanced,
+            genesis_key: *genesis_key,
+        }),
+    ))
+}
+
 /// Делегированный вход по сертификату v2 (`docs/user-id.md`): сертификат
 /// выписан этому устройству и этому статику, цепочка ID проверена и
 /// продолжает кеш, сертификат подписан текущим корнем, действует и не
-/// отозван. Дешёвые сверки — до проверки цепочки и подписей.
+/// отозван. Дешёвые сверки — до проверки цепочки и подписей; кеш
+/// сохраняется только после проверки сертификата.
+///
+/// `identity_key` hello — ключ подписи устройства из сертификата; на корне
+/// genesis допустим и сам ключ аккаунта (`USER_ID_10.md` §11, шаг 4).
+#[allow(clippy::too_many_arguments)]
 fn verify_device_cert_v2(
     hello: &ClientHello,
     claim: &HelloUserIdentity,
+    proof: &IdentityProof,
+    genesis_key: &UserId,
     cert_bytes: &[u8],
     remote_static: &[u8; 32],
     now_secs: u64,
@@ -1330,14 +1409,33 @@ fn verify_device_cert_v2(
     if &cert.fields.transport_key != remote_static {
         bail!("device certificate v2 does not match the authenticated noise static key");
     }
-    let (state, root_advanced) = admit_identity_chain(&hello.identity_key, claim, identities)?;
+    let pending = check_identity_chain(claim, proof, identities)?;
+    let state = pending.state();
     let revocations = match identities {
         Some(store) => store.revocations(&claim.user_id, state.seq)?,
         None => Vec::new(),
     };
     let fields = cert
-        .verify(&state, &revocations, now_secs, Some(max_ttl_secs))
+        .verify(state, &revocations, now_secs, Some(max_ttl_secs))
         .map_err(identity_rejected)?;
+    let seq = state.seq;
+    if hello.identity_key != fields.signing_key && !(seq == 0 && &hello.identity_key == genesis_key)
+    {
+        observability::observe_user_identity("rejected");
+        bail!(
+            "user identity rejected: identity key is neither the device signing key of the \
+             certificate v2 nor the unrotated genesis root"
+        );
+    }
+    // На корне genesis сертификат подписан ключом аккаунта: владение им
+    // доказано, и ключ связывается с ID так же, как при входе ключом.
+    if seq == 0 {
+        refuse_foreign_binding(claim, genesis_key, identities)?;
+    }
+    let root_advanced = commit_identity_chain(claim, proof, pending, identities)?;
+    if seq == 0 {
+        bind_genesis_key(claim, genesis_key, identities)?;
+    }
     Ok((
         SessionScope::from_cert_bits(fields.scope),
         Some(fields.not_before),
@@ -1346,65 +1444,106 @@ fn verify_device_cert_v2(
         Some(fields.not_after.saturating_add(CLOCK_SKEW_SECS)),
         Some(AdmittedUserIdentity {
             user_id: claim.user_id,
-            root_seq: state.seq,
+            root_seq: seq,
             cert_v2_device_id: Some(fields.device_id),
             root_advanced,
+            genesis_key: *genesis_key,
         }),
     ))
 }
 
-/// Цепочка `user_id → корень`: доказательство хэшируется в `user_id`, его
-/// корень genesis — `identity_key` (фаза 1), цепочка продолжает кеш ноды.
-/// Возвращает состояние и признак «вход продвинул корень».
-fn admit_identity_chain(
-    identity_key: &UserId,
+/// Цепочка `user_id → корень`: доказательство хэшируется в `user_id` и
+/// продолжает кеш ноды. Ничего не записывает.
+fn check_identity_chain(
     claim: &HelloUserIdentity,
+    proof: &IdentityProof,
     identities: Option<&UserIdentityStore>,
-) -> Result<(crate::identity::KeyState, bool)> {
-    let proof = IdentityProof::from_bytes(&claim.identity_proof).map_err(identity_rejected)?;
-    let admitted = match identities {
-        Some(store) => store.admit_proof(identity_key, &claim.user_id, &proof),
-        None => {
-            let record = proof.genesis(&claim.user_id).map_err(identity_rejected)?;
-            if record.root.bytes() != identity_key {
-                return Err(identity_rejected(IdentityError::WrongUser));
-            }
-            proof
-                .verify(&claim.user_id)
-                .map(|state| ProofAdmission {
-                    state,
-                    advanced: false,
-                })
-                .map_err(AdmitError::from)
-        }
+) -> Result<PendingProof> {
+    let checked = match identities {
+        Some(store) => store.check_proof(&claim.user_id, proof),
+        None => proof
+            .verify(&claim.user_id)
+            .map(PendingProof::unstored)
+            .map_err(AdmitError::from),
     };
-    let state = admitted.map_err(|err| {
-        if let AdmitError::Storage(storage) = &err {
-            observability::observe_user_identity("storage");
-            return anyhow::anyhow!("user identity storage unavailable: {storage:#}");
+    checked.map_err(|err| admission_error(claim, err))
+}
+
+/// Сохранить проверенную цепочку. Возвращает признак «вход продвинул
+/// корень».
+fn commit_identity_chain(
+    claim: &HelloUserIdentity,
+    proof: &IdentityProof,
+    pending: PendingProof,
+    identities: Option<&UserIdentityStore>,
+) -> Result<bool> {
+    let seq = pending.state().seq;
+    let advanced = match identities {
+        Some(store) => {
+            store
+                .commit_proof(proof, pending)
+                .map_err(|err| admission_error(claim, err))?
+                .advanced
         }
-        if err.is_chain_conflict() {
-            // Откат, развилка или чужая связка: так выглядит предъявление
-            // старого (возможно, украденного) корня после ротации.
-            warn!(
-                user = %hex::encode(identity_key),
-                user_identity = %hex::encode(claim.user_id),
-                error = %err,
-                "user identity chain conflict: possible use of a rotated-out root"
-            );
-            observability::observe_user_identity("conflict");
-            anyhow::anyhow!("user identity chain conflict: {err}")
-        } else {
-            observability::observe_user_identity("rejected");
-            anyhow::anyhow!("user identity rejected: {err}")
-        }
-    })?;
-    observability::observe_user_identity(if state.state.seq == 0 {
-        "admitted"
+        None => false,
+    };
+    observability::observe_user_identity(if seq == 0 { "admitted" } else { "rotated" });
+    Ok(advanced)
+}
+
+/// Ключ аккаунта, связанный с другим ID, — отказ до записи состояния:
+/// состояние чужой (возможно, воровской) цепочки незачем хранить. Гонку
+/// двух входов закрывает сама запись связки ([`bind_genesis_key`]).
+fn refuse_foreign_binding(
+    claim: &HelloUserIdentity,
+    genesis_key: &UserId,
+    identities: Option<&UserIdentityStore>,
+) -> Result<()> {
+    if let Some(store) = identities
+        && store
+            .bound_user_id(genesis_key)?
+            .is_some_and(|bound| bound != claim.user_id)
+    {
+        return Err(admission_error(claim, AdmitError::BoundToAnotherUser));
+    }
+    Ok(())
+}
+
+/// Связать корень genesis с ID (владение им вход уже доказал).
+fn bind_genesis_key(
+    claim: &HelloUserIdentity,
+    genesis_key: &UserId,
+    identities: Option<&UserIdentityStore>,
+) -> Result<()> {
+    match identities {
+        Some(store) => store
+            .bind_account_key(genesis_key, &claim.user_id)
+            .map_err(|err| admission_error(claim, err)),
+        None => Ok(()),
+    }
+}
+
+/// Отказ проверки идентичности 10.0: метрика, лог и текст для класса
+/// хендшейка.
+fn admission_error(claim: &HelloUserIdentity, err: AdmitError) -> anyhow::Error {
+    if let AdmitError::Storage(storage) = &err {
+        observability::observe_user_identity("storage");
+        return anyhow::anyhow!("user identity storage unavailable: {storage:#}");
+    }
+    if err.is_chain_conflict() {
+        // Откат, развилка или чужая связка: так выглядит предъявление
+        // старого (возможно, украденного) корня после ротации.
+        warn!(
+            user_identity = %hex::encode(claim.user_id),
+            error = %err,
+            "user identity chain conflict: possible use of a rotated-out root"
+        );
+        observability::observe_user_identity("conflict");
+        anyhow::anyhow!("user identity chain conflict: {err}")
     } else {
-        "rotated"
-    });
-    Ok((state.state, state.advanced))
+        observability::observe_user_identity("rejected");
+        anyhow::anyhow!("user identity rejected: {err}")
+    }
 }
 
 /// Клиент без полей 10.0, чей ключ аккаунта связан с уже повёрнутым ID:
@@ -2090,7 +2229,12 @@ mod tests {
         let identity = handshake_v10(static_secret, hello_v10(&chain, Some(1), Vec::new()))
             .await
             .unwrap();
-        assert_eq!(identity.user_id, chain.account().verifying_key().to_bytes());
+        // Фаза 2: адрес сессии — user_id, а не ключ аккаунта.
+        assert_eq!(identity.user_id, chain.user_id());
+        assert_eq!(
+            identity.identity_key,
+            chain.account().verifying_key().to_bytes()
+        );
         assert_eq!(identity.scope, SessionScope::FULL);
         assert_eq!(
             identity.user_identity,
@@ -2099,6 +2243,7 @@ mod tests {
                 root_seq: 0,
                 cert_v2_device_id: None,
                 root_advanced: false,
+                genesis_key: chain.account().verifying_key().to_bytes(),
             })
         );
 
@@ -2134,9 +2279,18 @@ mod tests {
             scope: 1,
             ..CertSpec::new(5, device_public, now, 3600)
         });
-        let identity = handshake_v10(device_secret, hello_v10(&chain, Some(5), cert.clone()))
+        // После ротации identity_key hello — ключ подписи устройства из
+        // сертификата v2.
+        let device_hello = |device_id: Option<u32>, cert: Vec<u8>| {
+            let mut hello = hello_v10(&chain, device_id, cert);
+            hello.identity_key = vec![0x33; 32];
+            hello
+        };
+        let identity = handshake_v10(device_secret, device_hello(Some(5), cert.clone()))
             .await
             .unwrap();
+        assert_eq!(identity.user_id, chain.user_id());
+        assert_eq!(identity.identity_key, [0x33; 32]);
         assert_eq!(identity.scope, SessionScope::from_cert_bits(1));
         assert_eq!(identity.cert_not_before, Some(now));
         assert_eq!(identity.cert_not_after, Some(now + 3600 + CLOCK_SKEW_SECS));
@@ -2157,11 +2311,19 @@ mod tests {
             ("another device", device_secret, Some(6), "another device"),
             ("no device id", device_secret, None, "requires a device id"),
         ] {
-            let err = handshake_v10(static_secret, hello_v10(&chain, device_id, cert.clone()))
+            let err = handshake_v10(static_secret, device_hello(device_id, cert.clone()))
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains(expected), "{label}: {err}");
         }
+        // Повёрнутый корень genesis в identity_key больше не принимается.
+        let err = handshake_v10(device_secret, hello_v10(&chain, Some(5), cert.clone()))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("neither the device signing key"),
+            "{err}"
+        );
         // Сертификат v2 при выключенном делегированном входе.
         let node = node();
         let node_public = node.public();
@@ -2177,7 +2339,7 @@ mod tests {
             client_stream,
             &node_public,
             &device_secret,
-            &hello_v10(&chain, Some(5), cert),
+            &device_hello(Some(5), cert),
             TEST_TIMEOUT,
             TEST_FRAME_MAX,
         )
