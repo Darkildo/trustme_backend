@@ -1,6 +1,8 @@
 //! Вход по идентификатору пользователя 10.0 (`docs/user-id.md`) на живой
 //! ноде: цепочка `user_id → корень → сертификат v2 → статик Noise`, кеш
 //! состояния ключей, связка с ключом аккаунта, ротация и подписанный отзыв.
+//! Фаза 2: адрес сессии 10.0 — `user_id` (очереди, доставка, пуш-токены,
+//! лимиты), он не меняется при ротации корня.
 //!
 //! Аккаунт — из тест-векторов ядра (seed `0x11…`): его genesis, событие
 //! ротации и следующий ключ (SLH-DSA-SHA2-256s, выводится из seed так же,
@@ -9,15 +11,19 @@
 mod common;
 
 use anyhow::{Result, bail};
+use std::time::Duration;
+
 use common::{
     Conn, FRAME_MAX, HANDSHAKE_TIMEOUT, ServerHandle, confirm, connect, connect_as, decode,
-    device_key, expect_auth_ok, expect_connection_gone, issue_device_cert, next_frame,
-    random_identity, spawn_server, unix_now_secs, user_id_of,
+    device_key, encode_delivery_ack, expect_auth_ok, expect_connection_gone, expect_incoming,
+    issue_device_cert, next_frame, next_incoming_within, random_identity, send_and_read_ack,
+    spawn_server, spawn_server_with_internals, unix_now_secs, user_id_of,
 };
 use ed25519_dalek::{Signer as _, SigningKey};
 use prost::Message as _;
 use serde_json::Value;
-use sha2::{Digest as _, Sha512};
+use sha2::{Digest as _, Sha256, Sha512};
+use sha3::Sha3_256;
 use slh_dsa::signature::Keypair as _;
 use tokio::net::TcpStream;
 use trust_message_tcp::config::LimitsConfig;
@@ -28,6 +34,9 @@ const DAY: u64 = 24 * 3600;
 const DEVICE: u16 = 3;
 const SCOPE_SEND: u32 = wire::DeviceCertScope::Send as u32;
 const ALL_DEVICES: u32 = u32::MAX;
+/// Ключ подписи устройства в сертификатах v2 этих тестов: после ротации
+/// он же `identity_key` hello.
+const DEVICE_SIGNING_KEY: [u8; 32] = [0x5a; 32];
 
 fn vectors() -> Value {
     serde_json::from_str(include_str!("vectors/user_id_10.json")).unwrap()
@@ -44,6 +53,16 @@ struct Account {
     user_id: Vec<u8>,
     genesis_proof: Vec<u8>,
     rotated_proof: Vec<u8>,
+}
+
+impl Account {
+    fn id(&self) -> [u8; 32] {
+        self.user_id.as_slice().try_into().unwrap()
+    }
+
+    fn key_bytes(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
 }
 
 fn account() -> Account {
@@ -130,7 +149,7 @@ fn cert_v2(
     body.extend_from_slice(&[1, 0x01, 0x00, 0x20]);
     body.extend_from_slice(transport_key);
     body.extend_from_slice(&[1, 0x02, 0x00, 0x20]);
-    body.extend_from_slice(&[0x5a; 32]);
+    body.extend_from_slice(&DEVICE_SIGNING_KEY);
     body.extend_from_slice(&scope.to_be_bytes());
     body.extend_from_slice(&not_before.to_be_bytes());
     body.extend_from_slice(&not_after.to_be_bytes());
@@ -199,10 +218,34 @@ async fn account_login(
     .await
 }
 
-/// Делегированный вход по сертификату v2.
+/// Делегированный вход по сертификату v2 на корне genesis: `identity_key`
+/// — ключ аккаунта (так делает клиент, пока корень не повёрнут).
 async fn device_login(
     server: &ServerHandle,
     account: &Account,
+    proof: &[u8],
+    device_secret: &[u8; 32],
+    device_id: u16,
+    cert: Vec<u8>,
+) -> Result<Conn> {
+    device_login_as(
+        server,
+        &account.key_bytes(),
+        &account.user_id,
+        proof,
+        device_secret,
+        device_id,
+        cert,
+    )
+    .await
+}
+
+/// Делегированный вход по сертификату v2 с заданным `identity_key` (после
+/// ротации — ключ подписи устройства из сертификата).
+async fn device_login_as(
+    server: &ServerHandle,
+    identity_key: &[u8; 32],
+    user_id: &[u8],
     proof: &[u8],
     device_secret: &[u8; 32],
     device_id: u16,
@@ -212,15 +255,105 @@ async fn device_login(
         server,
         device_secret,
         wire::NoiseClientHello {
-            identity_key: account.key.verifying_key().to_bytes().to_vec(),
+            identity_key: identity_key.to_vec(),
             device_id: Some(u32::from(device_id)),
-            user_id: account.user_id.clone(),
+            user_id: user_id.to_vec(),
             identity_proof: proof.to_vec(),
             device_cert_v2: cert,
             ..Default::default()
         },
     )
     .await
+}
+
+/// Чужой аккаунт 10.0 на корне genesis: ключ и его `user_id` с
+/// доказательством. Коммитмент следующего ключа ноде проверять не нужно —
+/// любые 32 байта.
+struct Peer {
+    key: SigningKey,
+    user_id: [u8; 32],
+    proof: Vec<u8>,
+}
+
+fn peer() -> Peer {
+    let key = random_identity();
+    let record = root_record(&key.verifying_key().to_bytes(), &[0x77; 32]);
+    Peer {
+        user_id: user_id_of_record(&record),
+        proof: proof_of(&record, &[]),
+        key,
+    }
+}
+
+async fn peer_login(server: &ServerHandle, peer: &Peer, device_id: u16) -> Result<Conn> {
+    connect_with(
+        server,
+        &peer.key.to_scalar_bytes(),
+        wire::NoiseClientHello {
+            identity_key: peer.key.verifying_key().to_bytes().to_vec(),
+            device_id: Some(u32::from(device_id)),
+            user_id: peer.user_id.to_vec(),
+            identity_proof: peer.proof.clone(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// `root_record` (`USER_ID_10.md` §2.1) с Ed25519-корнем.
+fn root_record(root: &[u8; 32], next_commit: &[u8; 32]) -> Vec<u8> {
+    let mut record = vec![0x01, 0x00, 0x01, 0x02, 0x00, 0x20];
+    record.extend_from_slice(root);
+    record.extend_from_slice(next_commit);
+    record
+}
+
+fn user_id_of_record(record: &[u8]) -> [u8; 32] {
+    let mut preimage = b"TM-UID-v1".to_vec();
+    preimage.extend_from_slice(&record[1..]);
+    Sha256::digest(&preimage).into()
+}
+
+/// `identity_proof` (§4.3).
+fn proof_of(record: &[u8], events: &[Vec<u8>]) -> Vec<u8> {
+    let mut proof = vec![0x01];
+    proof.extend_from_slice(&(record.len() as u16).to_be_bytes());
+    proof.extend_from_slice(record);
+    proof.push(events.len() as u8);
+    for event in events {
+        proof.extend_from_slice(&(event.len() as u32).to_be_bytes());
+        proof.extend_from_slice(event);
+    }
+    proof
+}
+
+/// Цепочка, которую строит любой, кто знает только открытый ключ
+/// `victim`: genesis с этим ключом, но со своим следующим ключом, и
+/// ротация на него. Секрет `victim` для этого не нужен — подпись genesis не
+/// требует, а ротацию подписывает раскрытый (свой) ключ.
+fn chain_over_foreign_genesis(
+    victim: &[u8; 32],
+    own_root: &slh_dsa::SigningKey<slh_dsa::Sha2_256s>,
+) -> ([u8; 32], Vec<u8>) {
+    let mut labeled = vec![0x05, 0x00, 0x40];
+    labeled.extend_from_slice(&own_root.verifying_key().to_vec());
+    let next_commit: [u8; 32] = Sha3_256::digest(&labeled).into();
+    let record = root_record(victim, &next_commit);
+    let user_id = user_id_of_record(&record);
+    let mut prior_preimage = b"TM-UID-chain-v1".to_vec();
+    prior_preimage.extend_from_slice(&record);
+    let prior = Sha256::digest(&prior_preimage);
+    let mut body = vec![0x01];
+    body.extend_from_slice(&user_id);
+    body.extend_from_slice(&1u32.to_be_bytes());
+    body.extend_from_slice(&prior);
+    body.extend_from_slice(&1u16.to_be_bytes());
+    body.extend_from_slice(&labeled);
+    body.extend_from_slice(&[0x99; 32]);
+    body.extend_from_slice(&1_800_000_100_000i64.to_be_bytes());
+    let signature = Root::SlhSha2_256s(own_root).sign(b"TM-ROT-v1", &body);
+    body.extend_from_slice(&signature);
+    (user_id, proof_of(&record, &[body]))
 }
 
 /// Нода сессию не открыла: хендшейк не сошёлся или соединение закрыто без
@@ -235,9 +368,10 @@ async fn assert_refused(attempt: Result<Conn>, label: &str) {
     }
 }
 
-async fn expect_ok(attempt: Result<Conn>, account: &SigningKey) -> Result<Conn> {
+/// Сессия открыта, и `AuthOk` несёт адрес `address`.
+async fn expect_ok(attempt: Result<Conn>, address: &[u8; 32]) -> Result<Conn> {
     let mut conn = attempt?;
-    expect_auth_ok(&next_frame(&mut conn).await?, &user_id_of(account))?;
+    expect_auth_ok(&next_frame(&mut conn).await?, address)?;
     Ok(conn)
 }
 
@@ -277,7 +411,7 @@ async fn signed_revoke(conn: &mut Conn, bytes: Vec<u8>) -> Result<wire::QueueAck
 async fn account_login_with_user_id_binds_the_key() -> Result<()> {
     let server = spawn_server("user_id_bind", LimitsConfig::default()).await?;
     let account = account();
-    // Адрес сессии в фазе 1 — ключ аккаунта: AuthOk несёт его же.
+    // Фаза 2: адрес сессии 10.0 — user_id, AuthOk несёт его.
     let _conn = expect_ok(
         account_login(
             &server,
@@ -286,11 +420,12 @@ async fn account_login_with_user_id_binds_the_key() -> Result<()> {
             &account.genesis_proof,
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
 
-    // Старый клиент того же ключа (корень не повёрнут) входит как прежде.
+    // Клиент без ID 10.0 того же ключа (корень не повёрнут) входит как
+    // прежде — под адресом-ключом.
     let mut legacy = connect(&server, &account.key).await?;
     expect_auth_ok(&next_frame(&mut legacy).await?, &user_id_of(&account.key))?;
 
@@ -354,7 +489,7 @@ async fn foreign_or_malformed_identity_is_refused() -> Result<()> {
             &account.genesis_proof,
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
     Ok(())
@@ -390,7 +525,7 @@ async fn delegated_login_by_device_cert_v2() -> Result<()> {
             cert(u32::from(DEVICE), &device.public),
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
     // Права — из сертификата v2: управлять очередями он не даёт.
@@ -410,8 +545,54 @@ async fn delegated_login_by_device_cert_v2() -> Result<()> {
         other => bail!("expected a forbidden QueueAck, got {other:?}"),
     }
 
+    // На корне genesis identity_key может быть и ключом подписи устройства.
+    expect_ok(
+        device_login_as(
+            &server,
+            &DEVICE_SIGNING_KEY,
+            &account.user_id,
+            &account.genesis_proof,
+            &device.secret,
+            DEVICE,
+            cert(u32::from(DEVICE), &device.public),
+        )
+        .await,
+        &account.id(),
+    )
+    .await?;
+    // А чужим ключом — нет.
+    assert_refused(
+        device_login_as(
+            &server,
+            &[0x44; 32],
+            &account.user_id,
+            &account.genesis_proof,
+            &device.secret,
+            DEVICE,
+            cert(u32::from(DEVICE), &device.public),
+        )
+        .await,
+        "identity key of neither the device nor the account",
+    )
+    .await;
+
     let other = device_key();
+    let stranger = random_identity();
     for (label, device_id, cert) in [
+        (
+            "certificate signed by another key for this user id",
+            DEVICE,
+            cert_v2(
+                &Root::Ed25519(&stranger),
+                &account.user_id,
+                0,
+                u32::from(DEVICE),
+                &device.public,
+                SCOPE_SEND,
+                now,
+                now + DAY,
+            ),
+        ),
         (
             "certificate of another static",
             DEVICE,
@@ -478,7 +659,8 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
     let device = device_key();
     let now = unix_now_secs();
 
-    // До ротации: вход ключом аккаунта и устройством v1.
+    // До ротации: вход ключом аккаунта (он связывает ключ с ID), клиент
+    // без ID того же ключа и устройство v1.
     let mut before = expect_ok(
         account_login(
             &server,
@@ -487,9 +669,11 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
             &account.genesis_proof,
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
+    let mut legacy_before =
+        expect_ok(connect(&server, &account.key).await, &account.key_bytes()).await?;
     let v1_cert = issue_device_cert(
         &account.key,
         DEVICE,
@@ -520,21 +704,38 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
         now,
         now + DAY,
     );
-    let _after = expect_ok(
+    // После ротации identity_key hello — ключ подписи устройства; ключ
+    // аккаунта (повёрнутый корень genesis) на его месте не принимается.
+    assert_refused(
         device_login(
             &server,
             &account,
             &account.rotated_proof,
             &device.secret,
             DEVICE,
-            new_cert,
+            new_cert.clone(),
         )
         .await,
-        &account.key,
+        "rotated genesis root as the identity key",
     )
-    .await?;
-    // Сессия прежнего корня закрыта сразу.
+    .await;
+    let rotated_login = |cert: Vec<u8>| {
+        device_login_as(
+            &server,
+            &DEVICE_SIGNING_KEY,
+            &account.user_id,
+            &account.rotated_proof,
+            &device.secret,
+            DEVICE,
+            cert,
+        )
+    };
+    // Адрес тот же: user_id ротацию переживает.
+    let _after = expect_ok(rotated_login(new_cert).await, &account.id()).await?;
+    // Сессии прежнего корня закрыты сразу: и сессия ID, и сессия без ID
+    // ключа, связанного с этим ID.
     expect_closed(&mut before).await?;
+    expect_closed(&mut legacy_before).await?;
 
     // Прежний корень больше ничего не открывает.
     assert_refused(
@@ -567,15 +768,7 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
     )
     .await;
     assert_refused(
-        device_login(
-            &server,
-            &account,
-            &account.rotated_proof,
-            &device.secret,
-            DEVICE,
-            old_cert,
-        )
-        .await,
+        rotated_login(old_cert).await,
         "certificate of the rotated-out root",
     )
     .await;
@@ -591,24 +784,12 @@ async fn rotation_locks_out_the_previous_root() -> Result<()> {
         now,
         now + DAY,
     );
-    expect_ok(
-        device_login(
-            &server,
-            &account,
-            &account.rotated_proof,
-            &device.secret,
-            DEVICE,
-            new_cert,
-        )
-        .await,
-        &account.key,
-    )
-    .await?;
+    expect_ok(rotated_login(new_cert).await, &account.id()).await?;
     // Чужие ключи без ID 10.0 не затронуты.
     let stranger = random_identity();
     expect_ok(
         connect_as(&server, &stranger, Some(1), FRAME_MAX).await,
-        &stranger,
+        &user_id_of(&stranger),
     )
     .await?;
     Ok(())
@@ -643,7 +824,7 @@ async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
             cert(),
         )
     };
-    let mut delegated = expect_ok(login().await, &account.key).await?;
+    let mut delegated = expect_ok(login().await, &account.id()).await?;
 
     // Подписанный отзыв принимает и делегированная сессия того же ID.
     let second = device_key();
@@ -666,7 +847,7 @@ async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
             ),
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
 
@@ -721,7 +902,7 @@ async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
             reissued,
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
 
@@ -735,7 +916,7 @@ async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
             &account.genesis_proof,
         )
         .await,
-        &account.key,
+        &account.id(),
     )
     .await?;
     let ack = signed_revoke(
@@ -752,4 +933,347 @@ async fn signed_revocation_closes_and_blocks_the_device() -> Result<()> {
         frame::Payload::Pong(_)
     ));
     Ok(())
+}
+
+/// Дождаться, пока у адреса не останется живых сессий: закрытие сокета
+/// клиентом нода замечает не мгновенно.
+async fn wait_offline(
+    registry: &trust_message_tcp::state::registry::ConnRegistry,
+    user: &[u8; 32],
+) {
+    for _ in 0..250 {
+        if !registry.has_user(user) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the session of {} did not go away", hex::encode(user));
+}
+
+/// Отказ до `AuthOk` кодом `code`.
+async fn expect_auth_error(attempt: Result<Conn>, code: u32) -> Result<()> {
+    let mut conn = attempt?;
+    match decode(&next_frame(&mut conn).await?)? {
+        frame::Payload::AuthError(err) if err.code == code => Ok(()),
+        other => bail!("expected AuthError {code}, got {other:?}"),
+    }
+}
+
+const QUIET: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn sessions_are_addressed_by_user_id() -> Result<()> {
+    let server = spawn_server("user_id_addressing", LimitsConfig::default()).await?;
+    let alice = account();
+    let bob = peer();
+    let mut alice_conn = expect_ok(
+        account_login(&server, &alice.key, &alice.user_id, &alice.genesis_proof).await,
+        &alice.id(),
+    )
+    .await?;
+    let mut bob_conn = expect_ok(peer_login(&server, &bob, 1).await, &bob.user_id).await?;
+
+    // Конверт на user_id доходит, отправитель в нём — тоже user_id.
+    let ack = send_and_read_ack(&mut bob_conn, &alice.id(), b"to the user id", 0).await?;
+    assert!(ack.ok, "{ack:?}");
+    let incoming = next_incoming_within(&mut alice_conn, Duration::from_secs(5))
+        .await?
+        .expect("delivered online");
+    assert_eq!(incoming.from_user_id, bob.user_id.to_vec());
+    assert_eq!(incoming.body, b"to the user id");
+    alice_conn
+        .send_frame(&encode_delivery_ack(incoming.message_id))
+        .await?;
+
+    // Ключ аккаунта — больше не адрес сессии 10.0: конверт на него ждёт
+    // в очереди адреса-ключа и достаётся только клиенту без ID.
+    let ack = send_and_read_ack(&mut bob_conn, &alice.key_bytes(), b"to the key", 0).await?;
+    assert!(ack.queued && !ack.ok, "{ack:?}");
+    assert!(
+        next_incoming_within(&mut alice_conn, QUIET)
+            .await?
+            .is_none(),
+        "a 10.0 session must not receive envelopes for the account key"
+    );
+    let mut legacy = expect_ok(connect(&server, &alice.key).await, &alice.key_bytes()).await?;
+    let incoming = expect_incoming(&next_frame(&mut legacy).await?)?;
+    assert_eq!(incoming.body, b"to the key");
+    assert_eq!(incoming.from_user_id, bob.user_id.to_vec());
+
+    // Ответ из сессии 10.0 приходит от user_id.
+    let ack = send_and_read_ack(&mut alice_conn, &bob.user_id, b"reply", 0).await?;
+    assert!(ack.ok, "{ack:?}");
+    let incoming = next_incoming_within(&mut bob_conn, Duration::from_secs(5))
+        .await?
+        .expect("reply delivered");
+    assert_eq!(incoming.from_user_id, alice.user_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_address_survives_root_rotation() -> Result<()> {
+    let (server, internals) =
+        spawn_server_with_internals("user_id_survives_rotation", LimitsConfig::default()).await?;
+    let alice = account();
+    let bob = peer();
+    let rotated_key = rotated_root(&alice);
+    let device = device_key();
+    let now = unix_now_secs();
+
+    // Нода знает Алису на корне genesis; Алиса уходит.
+    let genesis = expect_ok(
+        account_login(&server, &alice.key, &alice.user_id, &alice.genesis_proof).await,
+        &alice.id(),
+    )
+    .await?;
+    drop(genesis);
+    wait_offline(&internals.registry, &alice.id()).await;
+
+    // Пока её нет, Боб пишет на её user_id.
+    let mut bob_conn = expect_ok(peer_login(&server, &bob, 1).await, &bob.user_id).await?;
+    let ack = send_and_read_ack(&mut bob_conn, &alice.id(), b"while you were away", 0).await?;
+    assert!(ack.queued, "{ack:?}");
+
+    // После ротации — вход устройством нового корня под тем же адресом, и
+    // очередь та же.
+    let cert = cert_v2(
+        &Root::SlhSha2_256s(&rotated_key),
+        &alice.user_id,
+        1,
+        u32::from(DEVICE),
+        &device.public,
+        SCOPE_SEND,
+        now,
+        now + DAY,
+    );
+    let mut alice_device = expect_ok(
+        device_login_as(
+            &server,
+            &DEVICE_SIGNING_KEY,
+            &alice.user_id,
+            &alice.rotated_proof,
+            &device.secret,
+            DEVICE,
+            cert,
+        )
+        .await,
+        &alice.id(),
+    )
+    .await?;
+    let incoming = expect_incoming(&next_frame(&mut alice_device).await?)?;
+    assert_eq!(incoming.body, b"while you were away");
+    assert_eq!(incoming.from_user_id, bob.user_id.to_vec());
+
+    // И отправляет от того же user_id.
+    let ack = send_and_read_ack(&mut alice_device, &bob.user_id, b"back", 0).await?;
+    assert!(ack.ok, "{ack:?}");
+    let incoming = next_incoming_within(&mut bob_conn, Duration::from_secs(5))
+        .await?
+        .expect("delivered online");
+    assert_eq!(incoming.from_user_id, alice.user_id);
+    Ok(())
+}
+
+/// Открытый ключ аккаунта известен всем. Цепочка, построенная поверх него
+/// чужим следующим ключом, проходит проверку, но даёт свой user_id: ни
+/// адрес владельца ключа, ни его ID, ни связку она не занимает.
+#[tokio::test]
+async fn a_foreign_address_cannot_be_taken() -> Result<()> {
+    let server = spawn_server("user_id_foreign_address", LimitsConfig::default()).await?;
+    let alice = account();
+    let bob = peer();
+    let now = unix_now_secs();
+    let attacker_root = slh_dsa::SigningKey::<slh_dsa::Sha2_256s>::slh_keygen_internal(
+        &[1; 32], &[2; 32], &[3; 32],
+    );
+    let (forged_id, forged_proof) = chain_over_foreign_genesis(&alice.key_bytes(), &attacker_root);
+    assert_ne!(forged_id, alice.id());
+    let attacker_device = device_key();
+    let forged_cert = |user_id: &[u8], root_seq: u32| {
+        cert_v2(
+            &Root::SlhSha2_256s(&attacker_root),
+            user_id,
+            root_seq,
+            u32::from(DEVICE),
+            &attacker_device.public,
+            SCOPE_SEND,
+            now,
+            now + DAY,
+        )
+    };
+
+    // Сертификат своего корня на ID Алисы не проходит ни с её genesis, ни
+    // с её доказательством ротации.
+    for (label, proof, root_seq) in [
+        ("genesis proof", &alice.genesis_proof, 0),
+        ("rotation proof", &alice.rotated_proof, 1),
+    ] {
+        assert_refused(
+            device_login_as(
+                &server,
+                &DEVICE_SIGNING_KEY,
+                &alice.user_id,
+                proof,
+                &attacker_device.secret,
+                DEVICE,
+                forged_cert(&alice.user_id, root_seq),
+            )
+            .await,
+            label,
+        )
+        .await;
+    }
+    // Ключ аккаунта Алисы на месте identity_key повёрнутой цепочки — нет.
+    assert_refused(
+        device_login_as(
+            &server,
+            &alice.key_bytes(),
+            &forged_id,
+            &forged_proof,
+            &attacker_device.secret,
+            DEVICE,
+            forged_cert(&forged_id, 1),
+        )
+        .await,
+        "victim key as the identity key",
+    )
+    .await;
+    // Своя цепочка пускает — под своим адресом.
+    let mut attacker = expect_ok(
+        device_login_as(
+            &server,
+            &DEVICE_SIGNING_KEY,
+            &forged_id,
+            &forged_proof,
+            &attacker_device.secret,
+            DEVICE,
+            forged_cert(&forged_id, 1),
+        )
+        .await,
+        &forged_id,
+    )
+    .await?;
+
+    // Связку ключа Алисы такой вход не завёл: она входит и с ID 10.0, и без
+    // него, и получает своё.
+    let mut alice_conn = expect_ok(
+        account_login(&server, &alice.key, &alice.user_id, &alice.genesis_proof).await,
+        &alice.id(),
+    )
+    .await?;
+    expect_ok(connect(&server, &alice.key).await, &alice.key_bytes()).await?;
+    let mut bob_conn = expect_ok(peer_login(&server, &bob, 1).await, &bob.user_id).await?;
+    let ack = send_and_read_ack(&mut bob_conn, &alice.id(), b"for alice", 0).await?;
+    assert!(ack.ok, "{ack:?}");
+    let incoming = next_incoming_within(&mut alice_conn, Duration::from_secs(5))
+        .await?
+        .expect("delivered to alice");
+    assert_eq!(incoming.body, b"for alice");
+    assert!(
+        next_incoming_within(&mut attacker, QUIET).await?.is_none(),
+        "the forged chain must not receive alice's envelopes"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_tokens_and_limits_follow_the_user_id() -> Result<()> {
+    let transport = std::sync::Arc::new(trust_message_tcp::push::MockTransport::always_ok());
+    let limits = LimitsConfig {
+        max_sessions_per_user: 2,
+        max_push_devices_per_user: 1,
+        ..LimitsConfig::default()
+    };
+    let (server, internals) = common::spawn_node_with(
+        "user_id_push_limits",
+        limits,
+        common::NodeOptions {
+            push: Some(transport.clone()),
+            ..common::NodeOptions::default()
+        },
+    )
+    .await?;
+    let alice = account();
+    let bob = peer();
+    let alice_static = alice.key.to_scalar_bytes();
+    let login = |device: u16| {
+        connect_with(
+            &server,
+            &alice_static,
+            wire::NoiseClientHello {
+                identity_key: alice.key_bytes().to_vec(),
+                device_id: Some(u32::from(device)),
+                user_id: alice.user_id.clone(),
+                identity_proof: alice.genesis_proof.clone(),
+                ..Default::default()
+            },
+        )
+    };
+
+    // Лимит сессий — на user_id; адрес-ключ того же аккаунта считается
+    // отдельно.
+    let mut first = expect_ok(login(1).await, &alice.id()).await?;
+    let mut second = expect_ok(login(2).await, &alice.id()).await?;
+    expect_auth_error(login(3).await, 401).await?;
+    let mut legacy = expect_ok(
+        connect_as(&server, &alice.key, Some(3), FRAME_MAX).await,
+        &alice.key_bytes(),
+    )
+    .await?;
+
+    // Потолок устройств с пуш-токенами — тоже на user_id.
+    let ack = register_push(&mut first, "fcm-alice-1").await?;
+    assert!(ack.ok, "{}", ack.message);
+    let ack = register_push(&mut second, "fcm-alice-2").await?;
+    assert!(!ack.ok);
+    assert_eq!(ack.message, "push device limit reached");
+    let ack = register_push(&mut legacy, "fcm-alice-legacy").await?;
+    assert!(ack.ok, "{}", ack.message);
+
+    // Пробуждение по конверту на user_id уходит на токен сессии 10.0.
+    drop(first);
+    drop(second);
+    wait_offline(&internals.registry, &alice.id()).await;
+    let mut bob_conn = expect_ok(peer_login(&server, &bob, 1).await, &bob.user_id).await?;
+    let ack = send_and_read_ack(&mut bob_conn, &alice.id(), b"wake up", 0).await?;
+    assert!(ack.queued, "{ack:?}");
+    let woke = |transport: &trust_message_tcp::push::MockTransport| {
+        transport.sent_payloads().into_iter().any(|payload| {
+            payload.kind == trust_message_tcp::push::PushKind::Wake
+                && payload.user_id == alice.id()
+                && payload.token == "fcm-alice-1"
+        })
+    };
+    for _ in 0..250 {
+        if woke(&transport) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(woke(&transport), "no wake push for the user id");
+    assert!(
+        transport.sent_payloads().iter().all(|payload| payload.kind
+            != trust_message_tcp::push::PushKind::Wake
+            || payload.token != "fcm-alice-legacy"),
+        "the account-key address must not be woken by an envelope for the user id"
+    );
+    Ok(())
+}
+
+async fn register_push(conn: &mut Conn, token: &str) -> Result<wire::PushTokenAck> {
+    conn.send_frame(
+        &Frame {
+            proto_version: 1,
+            payload: Some(frame::Payload::RegisterPushToken(wire::RegisterPushToken {
+                token: token.to_string(),
+                platform: wire::PushPlatform::AndroidFcm as i32,
+            })),
+        }
+        .encode_to_vec(),
+    )
+    .await?;
+    match decode(&next_frame(conn).await?)? {
+        frame::Payload::PushTokenAck(ack) => Ok(ack),
+        other => bail!("expected PushTokenAck, got {other:?}"),
+    }
 }
