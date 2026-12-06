@@ -146,8 +146,11 @@ message RetentionConfig {
 // Нода → клиент: сессия установлена. Приходит не в ответ на запрос, а сразу
 // после Noise-хендшейка: identity клиента к этому моменту уже доказана.
 message AuthOk {
-  // 32 байта Ed25519 pk аккаунта. При входе без сертификата устройства
-  // статик Noise-сессии — его X25519-конверсия.
+  // Адрес сессии, 32 байта: `user_id` 10.0 (NoiseClientHello.user_id), если
+  // клиент вошёл с идентичностью 10.0; иначе — Ed25519 pk аккаунта
+  // (`identity_key`), как до 10.0 (docs/user-id.md). По нему клиента
+  // адресуют `ClientSend.recipient_id`, `IncomingMessage.from_user_id` и id
+  // очередей.
   bytes user_id = 1;
   uint64 server_time = 2;
 }
@@ -171,8 +174,9 @@ message AuthError {
 
 // Клиент → нода: отправить сообщение.
 message ClientSend {
-  // 32 байта Ed25519 pk получателя. Может быть пустым, если получателя
-  // определяет `queue_id` (см. ниже).
+  // Адрес получателя, 32 байта (как его `AuthOk.user_id`: `user_id` 10.0
+  // или Ed25519 pk клиента без идентичности 10.0). Может быть пустым, если
+  // получателя определяет `queue_id` (см. ниже).
   bytes recipient_id = 1;
   // E2E-шифротекст: нода в него не смотрит.
   bytes body = 2;
@@ -250,6 +254,7 @@ message IncomingMessage {
   // addressing and for legacy records without provenance. Never copied from
   // an ignored/unresolved ClientSend.queue_id (N-8).
   bytes queue_id = 6;
+  // Адрес отправителя — его `AuthOk.user_id`.
   bytes from_user_id = 1;
   bytes body = 2;
   optional uint32 from_device_id = 3;
@@ -274,7 +279,11 @@ message IncomingMessage {
 // `identity_key` — заявка: нода сверяет его X25519-конверсию с
 // аутентифицированным статиком соединения, несовпадение рвёт хендшейк.
 message NoiseClientHello {
-  // 32 байта Ed25519 pk — он же user_id.
+  // 32 байта Ed25519 pk. Без идентичности 10.0 (поле 5 пусто) — ключ
+  // аккаунта и адрес сессии. С ней — ключ аккаунта (корень genesis), а при
+  // входе по `device_cert_v2` — ключ подписи устройства из сертификата
+  // (на неповёрнутом корне допустим и ключ аккаунта); адрес тогда —
+  // `user_id`.
   bytes identity_key = 1;
   optional uint32 device_id = 2;
   // Делегированный вход. Если поле есть, статик соединения сверяется не с
@@ -290,9 +299,9 @@ message NoiseClientHello {
   SessionRole role = 4;
   // Идентификатор пользователя 10.0 (docs/user-id.md): 32 байта,
   // SHA-256 корневой записи. Пусто — клиент без идентичности 10.0 (вход
-  // как прежде). Фаза 1: адрес сессии — по-прежнему `identity_key`; нода
-  // хранит связку user_id ↔ identity_key и требует, чтобы корень genesis
-  // цепочки был равен `identity_key`.
+  // как прежде, адрес — `identity_key`). Не пусто — адрес сессии этот
+  // `user_id` (AuthOk, очереди, пуш-токены, лимиты, from_user_id). Без
+  // `device_cert_v2` корень genesis цепочки обязан быть `identity_key`.
   bytes user_id = 5;
   // Доказательство идентичности: корневая запись и события ротации
   // (`0x01 ‖ len16(root_record) ‖ root_record ‖ u8(n) ‖ (len32(event) ‖
@@ -303,8 +312,8 @@ message NoiseClientHello {
   // Сертификат устройства v2, подписанный текущим корнем (делегированный
   // вход). Если есть, статик соединения сверяется с его X25519-ключом, а
   // `device_id` hello — с его `device_id`; поле `device_cert` (v1) тогда
-  // не проверяется. Пусто — вход ключом аккаунта, возможен только пока
-  // корень не повёрнут (`seq = 0`).
+  // не проверяется. Пусто — вход ключом аккаунта (или сертификатом v1,
+  // подписанным им), возможен только пока корень не повёрнут (`seq = 0`).
   bytes device_cert_v2 = 7;
 }
 
@@ -594,7 +603,8 @@ message SignedServerConfig {
 //     `revoked = true` — вернуть id (идемпотентно).
 message AllocateQueue {
   // 32 байта — детерминированное выделение:
-  //   id = SHA-256("tm-queue-id-v1\0" ‖ owner_user_id(32) ‖ tag(32)).
+  //   id = SHA-256("tm-queue-id-v1\0" ‖ owner_user_id(32) ‖ tag(32)),
+  // owner_user_id — адрес сессии владельца (`AuthOk.user_id`).
   // Пусто — прежнее случайное выделение. Другая длина — INVALID.
   bytes tag = 1;
   // Unix-секунды; 0 — бессрочно. С этого момента очередь ведёт себя как
@@ -715,7 +725,8 @@ message RevokeDeviceCerts {
   // u32(device_id) ‖ u64(issued_before) ‖ i64(created_at_ms) ‖ root_sig`;
   // device_id = 0xFFFFFFFF — все устройства. Если поле не пусто, поля 1–3
   // не читаются. Подпись самодостаточна, поэтому отзыв принимается от любой
-  // сессии того же user_id, в том числе делегированной. Закрывает вход по
+  // сессии того же user_id, в том числе делегированной; от сессии без
+  // идентичности 10.0 — INVALID. Закрывает вход по
   // сертификатам v2 того же корня (root_seq) с not_before < issued_before.
   // Неверная подпись, чужой user_id, root_seq не текущего корня — INVALID.
   bytes signed_revocation = 4;
