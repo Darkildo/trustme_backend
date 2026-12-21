@@ -490,13 +490,51 @@ pub struct NoiseFramed<S> {
 /// `max_frame_len` отвергается до накопления байт.
 pub struct FrameAssembler {
     pending: BytesMut,
+    budget: Option<ReadBudget>,
     max_frame_len: usize,
+}
+
+/// Состояние живёт между отменяемыми вызовами next_frame. Повторный
+/// опрос select! и получение очередного фрагмента не продлевают срок.
+struct ReadBudget {
+    pool: std::sync::Arc<tokio::sync::Semaphore>,
+    reserved: Option<tokio::sync::OwnedSemaphorePermit>,
+    deadline: tokio::time::Instant,
+}
+
+impl ReadBudget {
+    const IDLE: Duration = Duration::from_secs(300);
+    const FRAME: Duration = Duration::from_secs(60);
+
+    fn reserve(&mut self, len: usize, first: bool) -> io::Result<()> {
+        let bytes = self
+            .pool
+            .clone()
+            .try_acquire_many_owned(len as u32)
+            .map_err(|_| io::Error::other("node receive budget full"))?;
+        match &mut self.reserved {
+            Some(held) => held.merge(bytes),
+            None => self.reserved = Some(bytes),
+        }
+        if first && len != 0 {
+            self.deadline = tokio::time::Instant::now() + Self::FRAME;
+        }
+        Ok(())
+    }
+
+    fn consumed(&mut self, size: usize, empty: bool) {
+        if let Some(held) = &mut self.reserved {
+            drop(held.split(size));
+        }
+        self.deadline = tokio::time::Instant::now() + if empty { Self::IDLE } else { Self::FRAME };
+    }
 }
 
 impl FrameAssembler {
     pub fn new(max_frame_len: usize) -> Self {
         Self {
             pending: BytesMut::new(),
+            budget: None,
             max_frame_len,
         }
     }
@@ -541,7 +579,15 @@ impl FrameAssembler {
         }
 
         let _ = self.pending.split_to(LOGICAL_HEADER_LEN);
-        Ok(Some(self.pending.split_to(frame_len)))
+        let frame = self.pending.split_to(frame_len);
+        if let Some(budget) = &mut self.budget {
+            budget.consumed(frame_len + LOGICAL_HEADER_LEN, self.pending.is_empty());
+            // Малый остаток не должен удерживать большую аллокацию предыдущего кадра.
+            if frame_len > NOISE_MAX_MESSAGE_LEN {
+                self.pending = BytesMut::from(&self.pending[..]);
+            }
+        }
+        Ok(Some(frame))
     }
 }
 
@@ -1039,6 +1085,14 @@ where
         self.assembler.max_frame_len()
     }
 
+    pub(crate) fn limit_reads(&mut self, pool: std::sync::Arc<tokio::sync::Semaphore>) {
+        self.assembler.budget = Some(ReadBudget {
+            pool,
+            reserved: None,
+            deadline: tokio::time::Instant::now() + ReadBudget::IDLE,
+        });
+    }
+
     /// Прочитать следующий логический кадр.
     ///
     /// Cancel-safe: единственная точка ожидания — чтение очередного
@@ -1051,7 +1105,18 @@ where
                 return Ok(Some(frame));
             }
 
-            let Some(message) = self.inner.next().await.transpose()? else {
+            let next = match &self.assembler.budget {
+                None => self.inner.next().await,
+                Some(budget) => {
+                    if budget.deadline <= tokio::time::Instant::now() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    tokio::time::timeout_at(budget.deadline, self.inner.next())
+                        .await
+                        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                }
+            };
+            let Some(message) = next.transpose()? else {
                 return Ok(None);
             };
 
@@ -1059,6 +1124,9 @@ where
                 .transport
                 .read_message(&message, &mut self.scratch)
                 .map_err(|err| io::Error::other(format!("noise decrypt failed: {err}")))?;
+            if let Some(budget) = &mut self.assembler.budget {
+                budget.reserve(len, self.assembler.pending.is_empty())?;
+            }
             self.assembler.push(&self.scratch[..len]);
         }
     }
@@ -1764,6 +1832,25 @@ fn write_new_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn receipt_budget_releases_consumed_and_abandoned_bytes() {
+        let pool = std::sync::Arc::new(tokio::sync::Semaphore::new(10));
+        let mut b = ReadBudget {
+            pool: pool.clone(),
+            reserved: None,
+            deadline: tokio::time::Instant::now() + ReadBudget::IDLE,
+        };
+        b.reserve(6, true).unwrap();
+        let limit = b.deadline;
+        b.reserve(4, false).unwrap();
+        assert_eq!(b.deadline, limit);
+        assert!(b.reserve(1, false).is_err());
+        b.consumed(7, false);
+        assert_eq!(pool.available_permits(), 7);
+        drop(b);
+        assert_eq!(pool.available_permits(), 10);
+    }
+
     use super::*;
     use tokio::net::{TcpListener, TcpStream};
 

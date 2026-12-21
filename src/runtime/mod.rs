@@ -584,8 +584,9 @@ secret = "0123456789abcdef0123"
         assert_eq!(live.limits.cfg().send_msgs_per_sec, 3);
         let snapshot = live.server_config.current();
         assert_eq!(snapshot.blobs.map(|b| b.max_size), Some(2048));
-        let first = live.connections.try_acquire().unwrap();
-        assert!(live.connections.try_acquire().is_none());
+        let peer = "192.0.2.1".parse().unwrap();
+        let first = live.connections.try_admit(peer).unwrap();
+        assert!(live.connections.try_admit(peer).is_err());
         drop(first);
         let user = [1u8; 32];
         for _ in 0..3 {
@@ -604,7 +605,7 @@ secret = "0123456789abcdef0123"
         let status = reloader.reload(false).unwrap();
         assert_eq!(status.result, "absent");
         assert_eq!(live.limits.cfg().send_msgs_per_sec, 70);
-        assert!(live.connections.try_acquire().is_some());
+        assert!(live.connections.try_admit(peer).is_ok());
         assert!(
             reloader.reload(true).is_some(),
             "SIGHUP rereads even unchanged files"

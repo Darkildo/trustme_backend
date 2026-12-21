@@ -1417,6 +1417,8 @@ pub struct Inspected {
     pub ports: Vec<String>,
     /// Значения `-v`.
     pub volumes: Vec<String>,
+    /// Ограничения из HostConfig. Не выводятся в Debug.
+    resources: Vec<String>,
 }
 
 impl fmt::Debug for Inspected {
@@ -1477,6 +1479,7 @@ impl Inspected {
         for volume in &self.volumes {
             args.extend(["-v".into(), volume.clone()]);
         }
+        args.extend(self.resources.iter().cloned());
         args.extend([
             "--env-file".into(),
             env_file.display().to_string(),
@@ -1522,6 +1525,29 @@ pub fn parse_container(json: &str) -> Result<Inspected> {
         port_bindings: Option<BTreeMap<String, Option<Vec<RawBinding>>>>,
         #[serde(default)]
         restart_policy: Option<RawRestart>,
+        #[serde(default)]
+        memory: i64,
+        #[serde(default)]
+        memory_swap: i64,
+        #[serde(default)]
+        memory_reservation: i64,
+        pids_limit: Option<i64>,
+        ulimits: Option<Vec<RawLimit>>,
+        log_config: Option<RawLog>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct RawLimit {
+        name: String,
+        soft: i64,
+        hard: i64,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct RawLog {
+        #[serde(rename = "Type")]
+        driver: String,
+        config: Option<BTreeMap<String, String>>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
@@ -1680,7 +1706,45 @@ pub fn parse_container(json: &str) -> Result<Inspected> {
         volumes.push(format!("{source}:{}{ro}", mount.destination));
     }
 
+    // Без переноса ограничений docker create молча вернулся бы к настройкам
+    // демона. Для существующих установок сохраняем выбор оператора.
+    let mut resources = Vec::new();
+    for (flag, value) in [
+        ("--memory", raw.host_config.memory),
+        ("--memory-swap", raw.host_config.memory_swap),
+        ("--memory-reservation", raw.host_config.memory_reservation),
+        (
+            "--pids-limit",
+            raw.host_config.pids_limit.unwrap_or_default(),
+        ),
+    ] {
+        if value != 0 {
+            resources.extend([flag.to_owned(), value.to_string()]);
+        }
+    }
+    for limit in raw.host_config.ulimits.unwrap_or_default() {
+        check_name(&limit.name).context("имя ulimit")?;
+        resources.extend([
+            "--ulimit".into(),
+            format!("{}={}:{}", limit.name, limit.soft, limit.hard),
+        ]);
+    }
+    if let Some(log) = raw.host_config.log_config {
+        check_name(&log.driver).context("драйвер логов")?;
+        // В параметрах удалённых драйверов бывают секреты. Не переносим их в argv.
+        if !matches!(log.driver.as_str(), "local" | "json-file")
+            && log.config.as_ref().is_some_and(|c| !c.is_empty())
+        {
+            bail!("настройки удалённого драйвера логов требуют ручного переноса");
+        }
+        resources.extend(["--log-driver".into(), log.driver]);
+        for (key, value) in log.config.unwrap_or_default() {
+            resources.extend(["--log-opt".into(), format!("{key}={value}")]);
+        }
+    }
+
     Ok(Inspected {
+        resources,
         image_id: raw.image,
         image: raw.config.image,
         running: raw.state.status == "running",
@@ -1984,6 +2048,23 @@ mod tests {
             "RUST_LOG=info\nBIND_PORT=18081\nRUST_BACKTRACE=1\n"
         );
         assert!(!format!("{c:?}").contains("BIND_PORT"));
+    }
+
+    #[test]
+    fn resources_survive_upgrade_and_rollback() {
+        let json = INSPECT.replace(
+            "\"HostConfig\": {",
+            r#""HostConfig": {
+            "Memory": 536870912, "MemorySwap": -1, "MemoryReservation": 268435456,
+            "PidsLimit": 512, "Ulimits": [{"Name":"nofile","Soft":4096,"Hard":8192}],
+            "LogConfig": {"Type":"json-file","Config":{"max-size":"12m","max-file":"2"}},"#,
+        );
+        let c = parse_container(&json).unwrap();
+        for image in ["new", c.image_id.as_str()] {
+            let args = c.create_args("node", image, Path::new("env")).join(" ");
+            assert!(args.contains("--memory 536870912 --memory-swap -1 --memory-reservation 268435456 --pids-limit 512 --ulimit nofile=4096:8192 --log-driver json-file --log-opt max-file=2 --log-opt max-size=12m"));
+        }
+        assert!(parse_container(&json.replace("json-file", "splunk")).is_err());
     }
 
     #[test]

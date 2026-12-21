@@ -472,8 +472,105 @@ fn claim_inflight(
         .map(|(_, delivery)| delivery)
 }
 
+/// Квота одна для аккаунта и всех его устройств. Счётчик, резерв и
+/// индекс по сроку живут в одной транзакции sled и переживают рестарт.
+/// Ключи: 1 || user, 2 || message_id, 0 || deadline || id (17).
+#[derive(Clone)]
+struct MailboxBudget {
+    tree: sled::Tree,
+    limit: u64,
+}
+
+impl MailboxBudget {
+    fn total(
+        value: Option<sled::IVec>,
+    ) -> sled::transaction::ConflictableTransactionResult<u64, sled::Error> {
+        match value {
+            None => Ok(0),
+            Some(bytes) => {
+                let value = bytes.as_ref().try_into().map_err(|_| {
+                    sled::transaction::ConflictableTransactionError::Abort(
+                        sled::Error::Unsupported("invalid JetStream quota counter".into()),
+                    )
+                })?;
+                Ok(u64::from_be_bytes(value))
+            }
+        }
+    }
+
+    fn reserve(&self, user: UserId, id: u64, bytes: u64, now: u64, ttl: u64) -> Result<bool> {
+        // Удаление по сроку JetStream не присылает. При новой записи
+        // снимаем небольшую порцию старых резервов без скана всего дерева.
+        for entry in self.tree.scan_prefix([0]).take(128) {
+            let (key, _) = entry?;
+            if key.len() != 17 {
+                continue;
+            }
+            if u64::from_be_bytes(key[1..9].try_into()?) > now {
+                break;
+            }
+            self.release(u64::from_be_bytes(key[9..].try_into()?))?;
+        }
+        let mut account = [1u8; 33];
+        account[1..].copy_from_slice(&user);
+        let mut key = [2u8; 9];
+        key[1..].copy_from_slice(&id.to_be_bytes());
+        let mut due = [0; 17];
+        due[1..9].copy_from_slice(&now.saturating_add(ttl).to_be_bytes());
+        due[9..].copy_from_slice(&id.to_be_bytes());
+        let mut record = [0; 57];
+        record[..32].copy_from_slice(&user);
+        record[32..40].copy_from_slice(&bytes.to_be_bytes());
+        record[40..].copy_from_slice(&due);
+        let result: Result<bool, sled::transaction::TransactionError> =
+            self.tree.transaction(|tx| {
+                let current = Self::total(tx.get(account)?)?;
+                let Some(sum) = current.checked_add(bytes).filter(|n| *n <= self.limit) else {
+                    return Ok(false);
+                };
+                if tx.get(key)?.is_some() {
+                    return Ok(false);
+                }
+                tx.insert(&account[..], &sum.to_be_bytes())?;
+                tx.insert(&key[..], &record[..])?;
+                tx.insert(&due[..], &[])?;
+                Ok(true)
+            });
+        Ok(result?)
+    }
+
+    fn release(&self, id: u64) -> Result<()> {
+        let mut key = [2u8; 9];
+        key[1..].copy_from_slice(&id.to_be_bytes());
+        let result: Result<(), sled::transaction::TransactionError> = self.tree.transaction(|tx| {
+            if let Some(record) = tx.remove(&key[..])? {
+                if record.len() != 57 {
+                    return Err(sled::transaction::ConflictableTransactionError::Abort(
+                        sled::Error::Unsupported("invalid JetStream quota record".into()),
+                    ));
+                }
+                let mut account = [1u8; 33];
+                account[1..].copy_from_slice(&record[..32]);
+                let mut size = [0; 8];
+                size.copy_from_slice(&record[32..40]);
+                let bytes = u64::from_be_bytes(size);
+                let current = Self::total(tx.get(account)?)?;
+                if current <= bytes {
+                    tx.remove(&account[..])?;
+                } else {
+                    tx.insert(&account[..], &(current - bytes).to_be_bytes())?;
+                }
+                tx.remove(&record[40..])?;
+            }
+            Ok(())
+        });
+        Ok(result?)
+    }
+}
+
 #[derive(Clone)]
 pub struct JetStreamBackend {
+    mailbox: MailboxBudget,
     client: async_nats::Client,
     context: jetstream::Context,
     stream_name: String,
@@ -530,6 +627,12 @@ impl DeliveryBackend {
                     })?;
                 let context = jetstream::new(client.clone());
                 let backend = Arc::new(JetStreamBackend {
+                    mailbox: MailboxBudget {
+                        tree: storage.broker_usage()?,
+                        // Один максимально разрешённый кадр должен помещаться.
+                        limit: (cfg.delivery.nats_stream_max_bytes as u64 / 4)
+                            .max(cfg.max_frame_len as u64 + 512),
+                    },
                     client,
                     context,
                     stream_name: cfg.delivery.nats_stream_name.clone(),
@@ -897,6 +1000,24 @@ impl JetStreamBackend {
             wake_hint,
             ttl_seconds,
         });
+        let now = unix_timestamp_secs().map_err(PublishError::Failed)?;
+        if !self
+            .mailbox
+            .reserve(
+                recipient_user_id,
+                message_id,
+                payload.len() as u64 + 256,
+                now,
+                self.stream_max_age
+                    .as_secs()
+                    .saturating_add(self.publish_timeout.as_secs().saturating_add(1)),
+            )
+            .map_err(PublishError::Failed)?
+        {
+            return Err(PublishError::Full(anyhow!(
+                "recipient byte budget exhausted"
+            )));
+        }
         // Таймаут — на всю публикацию целиком, включая ожидание ack от
         // стрима: без него мёртвый брокер держит задачу соединения на
         // дефолте клиента NATS, и отправитель всё это время не получает
@@ -917,8 +1038,16 @@ impl JetStreamBackend {
         .await;
 
         match published {
-            Ok(result) => result,
+            Ok(result) => {
+                if matches!(result, Err(PublishError::Full(_))) {
+                    self.mailbox
+                        .release(message_id)
+                        .map_err(PublishError::Failed)?;
+                }
+                result
+            }
             Err(_) => {
+                // Неизвестно, принял ли брокер запись. Резерв живёт до ACK или срока.
                 observability::observe_broker_publish_timeout();
                 Err(PublishError::Failed(anyhow!(
                     "JetStream publish timed out after {:?}",
@@ -1184,7 +1313,7 @@ impl JetStreamBackend {
             );
 
             let outgoing = OutboundFrame {
-                bytes: frame_bytes,
+                bytes: frame_bytes.into(),
                 message_id: Some(payload.message_id),
                 close_after_send: false,
                 sender_user_id: Some(payload.sender_user_id),
@@ -1195,7 +1324,7 @@ impl JetStreamBackend {
             let target_count = route_targets.len();
             let mut delivered = 0usize;
             for target in route_targets {
-                match target.tx.send(outgoing.clone()).await {
+                match target.try_deliver(outgoing.clone()) {
                     Ok(()) => {
                         delivered += 1;
                     }
@@ -1365,7 +1494,7 @@ impl JetStreamBackend {
         }
 
         let frame = OutboundFrame {
-            bytes: encode_auth_error(503, "delivery pump failed"),
+            bytes: encode_auth_error(503, "delivery pump failed").into(),
             message_id: None,
             sender_user_id: None,
             sender_device_id: None,
@@ -1413,7 +1542,7 @@ impl JetStreamBackend {
         if acked {
             observability::observe_message_broker_acked();
             if let Some(sequence) = inflight.pending_ack.stream_sequence {
-                self.forget_delivered(inflight.scope, sequence);
+                self.forget_delivered(inflight.scope, sequence, Some(message_id));
             }
         }
         Ok(acked)
@@ -1428,7 +1557,7 @@ impl JetStreamBackend {
         match message.ack_with(AckKind::Term).await {
             Ok(()) => {
                 if let Some(sequence) = sequence {
-                    self.forget_delivered(scope, sequence);
+                    self.forget_delivered(scope, sequence, None);
                 }
             }
             Err(term_err) => warn!(
@@ -1448,7 +1577,8 @@ impl JetStreamBackend {
     /// конвертам. Удаление идёт фоном — подтверждение уже состоялось, и
     /// сессия не ждёт ещё одного запроса к брокеру. Неудача ничего не
     /// теряет: запись уйдёт по `max_age`.
-    fn forget_delivered(&self, scope: DeliveryScope, sequence: u64) {
+    fn forget_delivered(&self, scope: DeliveryScope, sequence: u64, id: Option<u64>) {
+        let mailbox = self.mailbox.clone();
         let context = self.context.clone();
         let stream_name = self.stream_name.clone();
         tokio::spawn(async move {
@@ -1459,6 +1589,10 @@ impl JetStreamBackend {
                     error = %format!("{err:#}"),
                     "failed to delete a delivered envelope from the stream; it stays until max_age"
                 );
+            } else if let Some(id) = id
+                && let Err(err) = mailbox.release(id)
+            {
+                warn!(error = %err, "failed to release recipient byte budget");
             }
         });
     }
@@ -1760,6 +1894,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&path);
+    }
+
+    #[test]
+    fn mailbox_byte_budget_is_shared_and_released_by_ack_or_expiry() {
+        let db = sled::Config::new().temporary(true).open().unwrap();
+        let quota = super::MailboxBudget {
+            tree: db.open_tree("quota").unwrap(),
+            limit: 100,
+        };
+        assert!(quota.reserve(user(1), 1, 80, 10, 5).unwrap());
+        assert!(!quota.reserve(user(1), 2, 21, 10, 5).unwrap());
+        assert!(quota.reserve(user(2), 3, 80, 10, 5).unwrap());
+        quota.release(1).unwrap();
+        quota.release(1).unwrap();
+        assert!(quota.reserve(user(1), 4, 100, 11, 5).unwrap());
+        assert!(quota.reserve(user(2), 5, 100, 15, 5).unwrap());
+        assert!(!quota.reserve(user(1), 6, 1, 15, 5).unwrap());
+        assert!(quota.reserve(user(1), 7, 100, 16, 5).unwrap());
     }
 
     #[test]

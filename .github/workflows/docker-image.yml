@@ -45,11 +45,31 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      actions: read
       packages: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Require CI for this master commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=master&event=push&head_sha=$GITHUB_SHA&per_page=1"
+          for attempt in $(seq 1 90); do
+            result=$(gh api "$endpoint" --jq '.workflow_runs[0].conclusion // "pending"')
+            case "$result" in
+              success) exit 0 ;;
+              pending) sleep 20 ;;
+              *) echo "CI for $GITHUB_SHA ended with $result"; exit 1 ;;
+            esac
+          done
+          echo "No successful CI run for $GITHUB_SHA within 30 minutes"
+          exit 1
 
       # Пакет GHCR называется по репозиторию: доступ на запись в пакет
       # GITHUB_TOKEN получает только для пакетов своего репозитория.
@@ -73,6 +93,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push Docker image
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -81,3 +102,9 @@ jobs:
           tags: |
             ${{ steps.image.outputs.name }}:${{ github.sha }}
             ${{ steps.image.outputs.name }}:latest
+
+      - name: Attest the pushed image by digest
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}

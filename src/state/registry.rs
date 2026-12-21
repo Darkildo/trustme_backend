@@ -12,7 +12,7 @@ pub type ConnectionId = u64;
 
 #[derive(Clone, Debug)]
 pub struct OutboundFrame {
-    pub bytes: Vec<u8>,
+    pub bytes: bytes::Bytes,
     pub message_id: Option<u64>,
     pub sender_user_id: Option<UserId>,
     pub sender_device_id: Option<DeviceId>,
@@ -31,6 +31,8 @@ pub struct RoutedConnection {
     pub id: ConnectionId,
     pub device_id: Option<DeviceId>,
     pub tx: mpsc::Sender<OutboundFrame>,
+    node_bytes: Arc<tokio::sync::Semaphore>,
+    session_bytes: Arc<tokio::sync::Semaphore>,
     /// `not_before` сертификата делегированной сессии; `None` — сессия
     /// вошла ключом аккаунта, отзыв сертификатов её не касается.
     pub cert_not_before: Option<u64>,
@@ -111,6 +113,7 @@ pub struct ConnRegistry {
     inner: Arc<DashMap<UserId, Vec<RoutedConnection>>>,
     blob_sessions: Arc<DashMap<UserId, Vec<BlobSession>>>,
     next_connection_id: Arc<AtomicU64>,
+    outbound: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for ConnRegistry {
@@ -119,7 +122,44 @@ impl Default for ConnRegistry {
             inner: Arc::new(DashMap::new()),
             blob_sessions: Arc::new(DashMap::new()),
             next_connection_id: Arc::new(AtomicU64::new(1)),
+            outbound: Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024)),
         }
+    }
+}
+
+/// Копии содержимого разделяют память, но учитываются для каждой
+/// сессии. Разрешения освобождаются и при отмене записи или закрытии канала.
+struct HeldBytes {
+    bytes: bytes::Bytes,
+    _session: tokio::sync::OwnedSemaphorePermit,
+    _node: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for HeldBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl RoutedConnection {
+    pub(crate) fn try_deliver(
+        &self,
+        mut frame: OutboundFrame,
+    ) -> Result<(), mpsc::error::TrySendError<OutboundFrame>> {
+        let acquire = |pool: &Arc<tokio::sync::Semaphore>| {
+            let count = u32::try_from(frame.bytes.len()).ok()?;
+            pool.clone().try_acquire_many_owned(count).ok()
+        };
+        let Some((session, node)) = acquire(&self.session_bytes).zip(acquire(&self.node_bytes))
+        else {
+            return Err(mpsc::error::TrySendError::Full(frame));
+        };
+        frame.bytes = bytes::Bytes::from_owner(HeldBytes {
+            bytes: frame.bytes,
+            _session: session,
+            _node: node,
+        });
+        self.tx.try_send(frame)
     }
 }
 
@@ -155,6 +195,8 @@ impl ConnRegistry {
             id: connection_id,
             device_id,
             tx,
+            node_bytes: self.outbound.clone(),
+            session_bytes: Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)),
             cert_not_before,
             revocation: revocation.clone(),
             resync: resync.clone(),
@@ -561,5 +603,37 @@ mod tests {
         assert!(registry.has_user(&user(1)));
         assert!(registry.has_device(&user(1), 5));
         assert!(!registry.has_device(&user(1), 7));
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn outbound_bytes_are_bounded_and_returned_on_drop() {
+        let registry = ConnRegistry {
+            outbound: Arc::new(tokio::sync::Semaphore::new(10)),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(10);
+        let user = [1; 32];
+        registry.insert(user, None, tx);
+        let target = &registry.route_targets(&user, None)[0];
+        let frame = OutboundFrame {
+            bytes: bytes::Bytes::from_static(b"123456"),
+            message_id: None,
+            sender_user_id: None,
+            sender_device_id: None,
+            target_device_id: None,
+            close_after_send: false,
+        };
+        target.try_deliver(frame.clone()).unwrap();
+        assert!(target.try_deliver(frame.clone()).is_err());
+        let sending = rx.try_recv().unwrap();
+        assert_eq!(registry.outbound.available_permits(), 4);
+        drop(sending);
+        assert!(target.try_deliver(frame).is_ok());
+        drop(rx);
+        assert_eq!(registry.outbound.available_permits(), 10);
     }
 }

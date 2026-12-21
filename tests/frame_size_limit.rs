@@ -170,7 +170,7 @@ async fn oversized_frame_in_the_session_channel_does_not_close_the_session() -> 
     targets[0]
         .tx
         .send(OutboundFrame {
-            bytes: vec![0u8; FRAME_MAX + 1],
+            bytes: vec![0u8; FRAME_MAX + 1].into(),
             message_id: None,
             sender_user_id: None,
             sender_device_id: None,

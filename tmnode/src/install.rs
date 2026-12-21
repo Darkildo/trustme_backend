@@ -446,6 +446,26 @@ fn run_container(
         .iter()
         .map(|s| s.to_string())
         .collect();
+    // Те же ограничения должны пережить обновление и откат (parse_container).
+    if name == NODE_CONTAINER {
+        cmd.extend(
+            [
+                "--memory",
+                "1g",
+                "--memory-swap",
+                "1g",
+                "--ulimit",
+                "nofile=16384:16384",
+                "--log-driver",
+                "json-file",
+                "--log-opt",
+                "max-size=10m",
+                "--log-opt",
+                "max-file=3",
+            ]
+            .map(String::from),
+        );
+    }
     cmd.extend(extra.iter().map(|s| s.to_string()));
     for volume in volumes {
         cmd.push("-v".into());
@@ -817,7 +837,8 @@ mod tests {
         assert_eq!(docker_runs.len(), 2);
         assert_eq!(
             docker_runs[0].as_str(),
-            "docker run -d --name message-service --restart unless-stopped --network trustme \
+            "docker run -d --name message-service --restart unless-stopped --memory 1g --memory-swap 1g \
+             --ulimit nofile=16384:16384 --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 --network trustme \
              -p 18081:18081 -v /data:/srv/trust-message/data -e BIND_PORT=18081 \
              -e STORAGE_PATH=/srv/trust-message/data ghcr.io/darkildo/trustme_backend:v0.6.0"
         );

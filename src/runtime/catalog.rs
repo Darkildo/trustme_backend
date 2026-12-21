@@ -222,6 +222,30 @@ pub static CATALOG: &[Setting] = &[
         u64
     ),
     setting!(
+        "quota_max_inbox_bytes",
+        Messages,
+        Bytes,
+        Restart,
+        KIB,
+        1024 * TIB,
+        true,
+        "Суммарный объём недоставленных записей sled",
+        |t| t.limits.max_inbox_bytes,
+        u64
+    ),
+    setting!(
+        "inbox_disk_reserve_bytes",
+        Messages,
+        Bytes,
+        Restart,
+        KIB,
+        TIB,
+        true,
+        "Резерв свободного места для служебных записей sled",
+        |t| t.limits.inbox_disk_reserve,
+        u64
+    ),
+    setting!(
         "quota_max_messages_sender_pair",
         Messages,
         Count,
@@ -357,6 +381,18 @@ pub static CATALOG: &[Setting] = &[
         true,
         "Открытых TCP-соединений на ноду",
         |t| t.limits.max_connections,
+        usize
+    ),
+    setting!(
+        "limit_max_connections_per_ip",
+        Network,
+        Count,
+        Hot,
+        1,
+        COUNT_MAX,
+        true,
+        "Открытых TCP-соединений на IPv4 или IPv6 /64",
+        |t| t.limits.max_connections_per_ip,
         usize
     ),
     setting!(

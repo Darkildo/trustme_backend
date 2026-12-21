@@ -47,10 +47,15 @@ jobs:
       # Базовая линия clippy — ноль предупреждений, без списка исключений.
       # --workspace: без него проверяется только нода, а tmnode — нет.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
+
+      - name: Cold restore with a temporary node identity
+        run: |
+          cargo build --locked --bin trust_message_tcp
+          python3 scripts/test-node-restore.py target/debug/trust_message_tcp
 
   jetstream:
     name: delivery over JetStream
@@ -83,7 +88,7 @@ jobs:
 
       - name: Start NATS with JetStream
         run: |
-          nats-server -js -sd "$RUNNER_TEMP/nats" > "$RUNNER_TEMP/nats.log" 2>&1 &
+          nats-server -a 127.0.0.1 -js -sd "$RUNNER_TEMP/nats" > "$RUNNER_TEMP/nats.log" 2>&1 &
           for _ in $(seq 1 30); do
             if grep -q "Server is ready" "$RUNNER_TEMP/nats.log" 2>/dev/null; then
               exit 0
@@ -100,7 +105,7 @@ jobs:
         env:
           TRUST_MESSAGE_TEST_NATS_URL: nats://127.0.0.1:4222
           TRUST_MESSAGE_TEST_NATS_BIN: nats-server
-        run: cargo test --test jetstream_delivery -- --ignored --test-threads=1
+        run: cargo test --locked --test jetstream_delivery --test jetstream_session_confirmation --test queue_addressing --test blob_session -- --ignored --test-threads=1
 
   schema:
     name: buf lint / breaking
@@ -169,7 +174,7 @@ jobs:
 
       - name: Start NATS with JetStream
         run: |
-          nats-server -js -sd "$RUNNER_TEMP/nats" > "$RUNNER_TEMP/nats.log" 2>&1 &
+          nats-server -a 127.0.0.1 -js -sd "$RUNNER_TEMP/nats" > "$RUNNER_TEMP/nats.log" 2>&1 &
           for _ in $(seq 1 30); do
             if grep -q "Server is ready" "$RUNNER_TEMP/nats.log" 2>/dev/null; then
               exit 0

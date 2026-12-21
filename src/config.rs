@@ -104,7 +104,7 @@ pub struct BlobConfig {
     /// получают `QUOTA`, байт (`BLOB_DISK_RESERVE_BYTES`). Default: 5 GiB.
     pub disk_reserve: u64,
     /// Сколько живёт незавершённая загрузка после последнего сброса на
-    /// диск, сек (`BLOB_UPLOAD_STALE_SECS`). Default: 86 400.
+    /// диск, сек (`BLOB_UPLOAD_STALE_SECS`). Default: 1 800.
     pub upload_stale_secs: u64,
     /// Сколько помнить надгробия истёкших и удалённых блобов, сек
     /// (`BLOB_TOMBSTONE_SECS`). Default: `BLOB_MAX_TTL_SECS`.
@@ -152,7 +152,7 @@ impl Default for BlobConfig {
             quota_per_pair: GIB,
             upload_bytes_per_day: 4 * GIB,
             disk_reserve: 5 * GIB,
-            upload_stale_secs: 86_400,
+            upload_stale_secs: 1800,
             tombstone_secs: 30 * 86_400,
             max_sessions_per_user: 4,
             chunk_max: 1024 * 1024,
@@ -184,6 +184,10 @@ pub struct LimitsConfig {
     /// Потолок суммарного размера хранимых записей очереди, байт.
     /// Default: 64 MiB.
     pub max_bytes_per_queue: u64,
+    /// Общая ёмкость двух очередей sled, без служебных индексов.
+    pub max_inbox_bytes: u64,
+    /// Минимальный остаток для индексов, подтверждений и очистки sled.
+    pub inbox_disk_reserve: u64,
     /// Под-квота одного отправителя на пару sender→recipient (сообщений).
     /// Default: 2 000.
     pub max_messages_sender_pair: usize,
@@ -257,6 +261,8 @@ pub struct LimitsConfig {
     /// раньше, нода перестаёт принимать вовсе, и соединения копятся в
     /// backlog вместо быстрого отказа.
     pub max_connections: usize,
+    /// Все TCP-сессии IPv4 или IPv6 /64, в том числе до подтверждения.
+    pub max_connections_per_ip: usize,
     /// Простой соединения до первой TCP keepalive-пробы
     /// (`TCP_KEEPALIVE_SECS`), сек. Default: 60. `0` выключает keepalive.
     ///
@@ -293,6 +299,8 @@ impl Default for LimitsConfig {
             ttl_min_seconds: 24 * 60 * 60,
             max_messages_per_queue: 10_000,
             max_bytes_per_queue: 64 * 1024 * 1024,
+            max_inbox_bytes: 4 * 1024 * 1024 * 1024,
+            inbox_disk_reserve: 512 * 1024 * 1024,
             max_messages_sender_pair: 2_000,
             send_msgs_per_sec: 100,
             send_bytes_per_day: 256 * 1024 * 1024,
@@ -305,6 +313,7 @@ impl Default for LimitsConfig {
             handshake_max_inflight: 256,
             handshake_max_inflight_per_ip: 32,
             max_connections: 4096,
+            max_connections_per_ip: 256,
             tcp_keepalive_secs: 60,
             tcp_keepalive_interval_secs: 15,
             tcp_keepalive_retries: 4,
@@ -925,6 +934,10 @@ struct RawConfig {
     #[serde(default)]
     quota_max_bytes_per_queue: Option<u64>,
     #[serde(default)]
+    quota_max_inbox_bytes: Option<u64>,
+    #[serde(default)]
+    inbox_disk_reserve_bytes: Option<u64>,
+    #[serde(default)]
     quota_max_messages_sender_pair: Option<usize>,
     #[serde(default)]
     rate_limit_send_msgs_per_sec: Option<u32>,
@@ -952,6 +965,8 @@ struct RawConfig {
     limit_handshake_inflight_per_ip: Option<usize>,
     #[serde(default)]
     limit_max_connections: Option<usize>,
+    #[serde(default)]
+    limit_max_connections_per_ip: Option<usize>,
     #[serde(default)]
     tcp_keepalive_secs: Option<u64>,
     #[serde(default)]
@@ -1071,6 +1086,8 @@ fn resolve(raw: RawConfig) -> anyhow::Result<Config> {
         ttl_min_seconds,
         quota_max_messages_per_queue,
         quota_max_bytes_per_queue,
+        quota_max_inbox_bytes,
+        inbox_disk_reserve_bytes,
         quota_max_messages_sender_pair,
         rate_limit_send_msgs_per_sec,
         rate_limit_send_bytes_per_day,
@@ -1085,6 +1102,7 @@ fn resolve(raw: RawConfig) -> anyhow::Result<Config> {
         limit_handshake_inflight,
         limit_handshake_inflight_per_ip,
         limit_max_connections,
+        limit_max_connections_per_ip,
         tcp_keepalive_secs,
         tcp_keepalive_interval_secs,
         tcp_keepalive_retries,
@@ -1198,6 +1216,8 @@ fn resolve(raw: RawConfig) -> anyhow::Result<Config> {
         max_messages_per_queue: quota_max_messages_per_queue
             .unwrap_or(defaults.max_messages_per_queue),
         max_bytes_per_queue: quota_max_bytes_per_queue.unwrap_or(defaults.max_bytes_per_queue),
+        max_inbox_bytes: quota_max_inbox_bytes.unwrap_or(defaults.max_inbox_bytes),
+        inbox_disk_reserve: inbox_disk_reserve_bytes.unwrap_or(defaults.inbox_disk_reserve),
         max_messages_sender_pair: quota_max_messages_sender_pair
             .unwrap_or(defaults.max_messages_sender_pair),
         send_msgs_per_sec: rate_limit_send_msgs_per_sec.unwrap_or(defaults.send_msgs_per_sec),
@@ -1214,6 +1234,8 @@ fn resolve(raw: RawConfig) -> anyhow::Result<Config> {
         handshake_max_inflight_per_ip: limit_handshake_inflight_per_ip
             .unwrap_or(defaults.handshake_max_inflight_per_ip),
         max_connections: limit_max_connections.unwrap_or(defaults.max_connections),
+        max_connections_per_ip: limit_max_connections_per_ip
+            .unwrap_or(defaults.max_connections_per_ip),
         tcp_keepalive_secs: tcp_keepalive_secs.unwrap_or(defaults.tcp_keepalive_secs),
         tcp_keepalive_interval_secs: tcp_keepalive_interval_secs
             .unwrap_or(defaults.tcp_keepalive_interval_secs),

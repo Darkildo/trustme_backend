@@ -9,7 +9,7 @@ use crate::delivery::DeliveryBackend;
 use crate::net::conn::handle_conn;
 use crate::net::ice::SharedIce;
 use crate::net::noise::{HandshakePolicy, NodeIdentity};
-use crate::net::rate_limit::{HandshakeAdmission, LiveGate, SessionLimits};
+use crate::net::rate_limit::{HandshakeAdmission, SessionLimits};
 use crate::observability;
 use crate::push::PushScheduler;
 use crate::state::{push_tokens::PushTokenStore, registry::ConnRegistry, storage::Storage};
@@ -37,10 +37,8 @@ pub struct Live {
     /// Потолок открытых соединений. Лимит хендшейков ограничивает только
     /// вход, а сессий на пользователя — только одного пользователя; без
     /// общего потолка число задач и буферов растёт, пока не кончится память
-    /// или дескрипторы. Место держится всё время жизни соединения. Потолка
-    /// на IP у установленных сессий нет намеренно: за carrier-grade NAT с
-    /// одного адреса приходят сотни честных устройств.
-    pub connections: Arc<LiveGate>,
+    /// или дескрипторы. Место на ноде и в подсети держится до закрытия сокета.
+    pub connections: Arc<HandshakeAdmission>,
     pub server_config: SharedServerConfig,
     /// ICE-серверы для учёток звонков (§6.12).
     pub ice: SharedIce,
@@ -55,7 +53,10 @@ impl Live {
                 cfg.limits.handshake_max_inflight,
                 cfg.limits.handshake_max_inflight_per_ip,
             )),
-            connections: Arc::new(LiveGate::new(cfg.limits.max_connections)),
+            connections: Arc::new(HandshakeAdmission::new(
+                cfg.limits.max_connections,
+                cfg.limits.max_connections_per_ip,
+            )),
             server_config: SharedServerConfig::new(cfg.server_config_snapshot()),
             ice: SharedIce::new(cfg.ice.clone()),
             blobs,
@@ -71,7 +72,10 @@ impl Live {
             cfg.limits.handshake_max_inflight,
             cfg.limits.handshake_max_inflight_per_ip,
         );
-        self.connections.set_limit(cfg.limits.max_connections);
+        self.connections.set_limits(
+            cfg.limits.max_connections,
+            cfg.limits.max_connections_per_ip,
+        );
         if let Some(store) = &self.blobs {
             store.set_config(&cfg.blobs);
         }
@@ -145,9 +149,9 @@ pub async fn accept_loop_live(
         let (stream, addr) = accept_with_backoff(|| listener.accept(), &mut backoff).await;
         observability::observe_listener_accept_ok();
 
-        let connection_permit = match live.connections.try_acquire() {
-            Some(permit) => permit,
-            None => {
+        let connection_permit = match live.connections.try_admit(addr.ip()) {
+            Ok(permit) => permit,
+            Err(_) => {
                 observability::observe_connection_limit_rejected();
                 debug!(peer = %addr, "connection limit reached; closing connection");
                 // Закрытие до хендшейка: ожидание места — та же нагрузка,

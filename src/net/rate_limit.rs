@@ -320,6 +320,15 @@ impl Drop for AdmissionGuard {
     }
 }
 
+/// Объединяем временные IPv6-адреса одной сети. IPv4-mapped IPv6
+/// учитываем вместе с обычным IPv4.
+fn admission_key(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        ip => ip,
+    }
+}
+
 impl HandshakeAdmission {
     /// `0` в любом из лимитов означает «не ограничено».
     pub fn new(max_inflight: usize, max_inflight_per_ip: usize) -> Self {
@@ -342,6 +351,7 @@ impl HandshakeAdmission {
     /// та же нагрузка, от которой мы защищаемся, поэтому лишнее соединение
     /// закрывается сразу.
     pub fn try_admit(&self, peer: IpAddr) -> Result<AdmissionGuard, AdmissionReject> {
+        let peer = admission_key(peer);
         let global = self.global.try_acquire().ok_or(AdmissionReject::Global)?;
 
         let per_ip_limit = self.per_ip_limit.load(Ordering::Relaxed);
@@ -374,7 +384,10 @@ impl HandshakeAdmission {
 
     /// Сколько хендшейков этого IP сейчас в работе (для тестов и диагностики).
     pub fn inflight_for(&self, peer: IpAddr) -> usize {
-        self.per_ip.get(&peer).map(|entry| *entry).unwrap_or(0)
+        self.per_ip
+            .get(&admission_key(peer))
+            .map(|entry| *entry)
+            .unwrap_or(0)
     }
 }
 
@@ -385,6 +398,7 @@ pub struct SessionLimits {
     /// перезапуска, и следующая операция любой сессии видит новые.
     cfg: RwLock<LimitsConfig>,
     pub send: SendRateLimiter,
+    pub(crate) inbound: Arc<tokio::sync::Semaphore>,
     /// Недавние ответы «очередь полна» (см. [`QueueFullCache`]).
     pub queue_full: QueueFullCache,
     /// Операции хранилища файлов в секунду на пользователя
@@ -403,6 +417,7 @@ impl SessionLimits {
 
     pub fn for_node(cfg: LimitsConfig, blobs: &BlobConfig) -> Self {
         Self {
+            inbound: Arc::new(tokio::sync::Semaphore::new(64 * 1024 * 1024)),
             send: SendRateLimiter::new(cfg.send_msgs_per_sec, cfg.send_bytes_per_day),
             queue_full: QueueFullCache::default(),
             blob_ops: SendRateLimiter::new(blobs.ops_per_sec, 0),
@@ -501,6 +516,18 @@ const SECS_PER_DAY: u64 = 86_400;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn address_slots_share_v6_prefix_and_mapped_v4() {
+        let gate = HandshakeAdmission::new(4, 1);
+        let v6 = gate.try_admit("2001:db8::1".parse().unwrap()).unwrap();
+        assert!(gate.try_admit("2001:db8::2".parse().unwrap()).is_err());
+        assert!(gate.try_admit("2001:db8:0:1::1".parse().unwrap()).is_ok());
+        let _v4 = gate.try_admit("192.0.2.1".parse().unwrap()).unwrap();
+        assert!(gate.try_admit("::ffff:192.0.2.1".parse().unwrap()).is_err());
+        drop(v6);
+        assert!(gate.try_admit("2001:db8::2".parse().unwrap()).is_ok());
+    }
+
     use super::{AdmissionReject, HandshakeAdmission, PingGate, SendRateLimiter};
 
     fn user(seed: u8) -> crate::state::registry::UserId {

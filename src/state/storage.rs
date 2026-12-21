@@ -32,6 +32,10 @@ use crate::state::registry::DeviceId;
 use anyhow::{Context, Result, bail};
 use sled::transaction::TransactionError;
 use sled::{Db, IVec, Transactional, Tree};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::{task::JoinHandle, time::sleep};
 use tracing::{info, warn};
@@ -183,6 +187,10 @@ fn ttl_expired(ttl_seconds: u64, created_at_secs: u64, now_secs: u64) -> bool {
 #[derive(Clone)]
 pub struct Storage {
     db: Db,
+    path: Arc<std::path::PathBuf>,
+    inbox_bytes: Arc<AtomicU64>,
+    max_inbox_bytes: u64,
+    disk_reserve: u64,
     inbox: Tree,          // ключ: [recipientId 32] + u64(be) msgId
     device_inbox: Tree,   // ключ: [recipientId 32] + deviceId(be) + u64(be) msgId
     message_queues: Tree, // exact inbox key → resolved mailbox queue id (N-8)
@@ -210,7 +218,12 @@ impl Storage {
         offline_messages_retention: RetentionPolicy,
     ) -> Result<Self> {
         let db = sled::open(path)?;
+        let limits = crate::config::LimitsConfig::default();
         let storage = Self {
+            path: Arc::new(path.into()),
+            inbox_bytes: Arc::default(),
+            max_inbox_bytes: limits.max_inbox_bytes,
+            disk_reserve: limits.inbox_disk_reserve,
             inbox: db.open_tree("inbox")?,
             device_inbox: db.open_tree("device_inbox")?,
             message_queues: db.open_tree("message_queues")?,
@@ -230,6 +243,28 @@ impl Storage {
         storage.rebuild_queue_stats()?;
         storage.prune_provenance_orphans()?;
         Ok(storage)
+    }
+
+    /// Вызывается до передачи копий хранилища в обработчики.
+    pub fn with_inbox_limits(mut self, bytes: u64, reserve: u64) -> Self {
+        self.max_inbox_bytes = bytes;
+        self.disk_reserve = reserve;
+        self
+    }
+
+    fn reserve_record(&self, len: u64) -> Result<()> {
+        if self.disk_reserve > 0
+            && fs2::available_space(&*self.path)? < self.disk_reserve.saturating_add(len)
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::StorageFull).into());
+        }
+        self.inbox_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(len)
+                    .filter(|sum| self.max_inbox_bytes == 0 || *sum <= self.max_inbox_bytes)
+            })
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::StorageFull))?;
+        Ok(())
     }
 
     /// Пересобрать счётчики очередей с нуля.
@@ -265,6 +300,8 @@ impl Storage {
         }
 
         let mut batch = sled::Batch::default();
+        self.inbox_bytes
+            .store(totals.values().map(|q| q.bytes).sum(), Ordering::Relaxed);
         for (prefix, counters) in totals {
             batch.insert(
                 prefix,
@@ -313,6 +350,10 @@ impl Storage {
     /// типизированный store, а не голый `Db`.
     pub fn queue_store(&self) -> Result<crate::state::queues::QueueStore> {
         crate::state::queues::QueueStore::open(&self.db)
+    }
+
+    pub(crate) fn broker_usage(&self) -> Result<Tree> {
+        Ok(self.db.open_tree("jetstream_quota")?)
     }
 
     /// Отзывы сертификатов устройств: дерево в общей базе, наружу —
@@ -520,6 +561,7 @@ impl Storage {
         let mut expired_keys = Vec::new();
         let mut messages = Vec::new();
         let mut next_from = None;
+        let mut batch_bytes = 0usize;
 
         let result: Result<()> = (|| {
             for entry in tree.range(start..) {
@@ -531,7 +573,11 @@ impl Storage {
                 if skip(id) {
                     continue;
                 }
-                if messages.len() >= limit {
+                // Одну крупную запись разрешаем всегда, иначе курсор застрянет.
+                if messages.len() >= limit
+                    || (!messages.is_empty()
+                        && batch_bytes.saturating_add(value.len()) > 1024 * 1024)
+                {
                     next_from = Some(id);
                     break;
                 }
@@ -544,6 +590,7 @@ impl Storage {
                     expired_keys.push(key);
                     continue;
                 }
+                batch_bytes += value.len();
                 messages.push(StoredMessage {
                     queue_id: self.queue_id_for(&key)?,
                     id,
@@ -1155,6 +1202,8 @@ impl Storage {
 
     /// Учесть исчезновение записи из очереди.
     fn note_removed(&self, prefix: &[u8], value: &[u8]) -> Result<()> {
+        self.inbox_bytes
+            .fetch_sub(value.len() as u64, Ordering::Relaxed);
         self.bump_queue_counters(prefix, -1, -(value.len() as i64))?;
         if let Some(sender) = sender_of(value) {
             self.bump_sender_counter(prefix, sender, -1)?;
@@ -1259,6 +1308,7 @@ impl Storage {
     ) -> Result<()> {
         let prefix = key[..prefix_len.min(key.len())].to_vec();
         let stored_len = value.len();
+        self.reserve_record(stored_len as u64)?;
         let sender = sender_of(&value).map(|sender| sender.to_vec());
         let inserted: Result<(), TransactionError> =
             (tree, &self.message_queues).transaction(|(messages, queues)| {
@@ -1277,6 +1327,8 @@ impl Storage {
                 Ok(())
             }
             Err(err) => {
+                self.inbox_bytes
+                    .fetch_sub(stored_len as u64, Ordering::Relaxed);
                 observability::observe_storage_operation(op_name, "error", started.elapsed());
                 Err(err.into())
             }
@@ -1727,6 +1779,31 @@ mod tests {
             .get(b"storage_version")
             .unwrap()
             .map(|raw| raw.to_vec())
+    }
+
+    #[test]
+    fn global_inbox_limit_survives_restart_and_releases_on_ack() {
+        let path = temp_path("inbox_limit");
+        let open = || {
+            Storage::open(&path, keep_for_days(30), keep_for_days(30))
+                .unwrap()
+                .with_inbox_limits(100, 0)
+        };
+        let add = |s: &Storage, user| {
+            s.enqueue_inbox_with_queue(&[user; 32], &[2; 32], None, &[0; 32], None, 0, None)
+        };
+        let s = open();
+        let id = add(&s, 1).unwrap().id;
+        assert!(add(&s, 3).is_err());
+        drop(s);
+        let s = open();
+        assert!(add(&s, 3).is_err());
+        s.remove_inbox(&[1; 32], id).unwrap();
+        add(&s, 3).unwrap();
+        let s = s.with_inbox_limits(0, u64::MAX);
+        assert!(add(&s, 4).is_err());
+        drop(s);
+        cleanup(&path);
     }
 
     #[test]

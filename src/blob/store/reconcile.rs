@@ -213,6 +213,9 @@ impl BlobStore {
             } else {
                 uploading_bytes += live.size;
                 uploading_count += 1;
+                *usage
+                    .entry(super::pending_key(&live.uploader).to_vec())
+                    .or_default() += 1;
             }
         }
         self.inner.expiry.apply_batch(expiry)?;

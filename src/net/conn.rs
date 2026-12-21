@@ -150,6 +150,7 @@ pub async fn handle_conn(
         }
     };
 
+    framed.limit_reads(limits.inbound.clone());
     let user_id = identity.user_id;
     let device_id = identity.device_id;
     let protocol_version = identity.protocol_version;
@@ -1093,6 +1094,11 @@ pub async fn handle_conn(
                               };
                               match enqueued {
                                   Ok(result) => result,
+                                  Err(err) if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull) => {
+                                      reject_send(&mut framed, SendRejectReason::Full).await?;
+                                      messages_rejected += 1;
+                                      continue;
+                                  }
                                   Err(err) => {
                                       // Диск кончился или БД повреждена.
                                       // Сессия при этом остаётся живой:
@@ -1125,6 +1131,7 @@ pub async fn handle_conn(
                               priority,
                               used_queue_id,
                           );
+                          let incoming = bytes::Bytes::from(incoming);
                           // Снимок целей — после записи в очередь: сессия,
                           // зарегистрированная до снимка, получит уведомление,
                           // а зарегистрированная после него — найдёт запись
@@ -1149,7 +1156,16 @@ pub async fn handle_conn(
                                   sender_device_id: device_id,
                                   target_device_id: recipient_device_id,
                               };
-                              match target.tx.try_send(outgoing) {
+                              match target.try_deliver(outgoing) {
+                                  // Бюджет байтов исчерпан, но в канале ещё есть
+                                  // место. Запись уже в sled. Достаточно одного
+                                  // сигнала перечитать очередь, в том числе для
+                                  // последующих конвертов до обработки сигнала.
+                                  Err(TrySendError::Full(_)) if enqueue_result.stored
+                                      && target.tx.capacity() > 0 && !target.tx.is_closed() => {
+                                      target.resync.notify_one();
+                                      delivered_count += 1;
+                                  }
                                   Ok(()) => {
                                       delivered_count += 1;
                                   }

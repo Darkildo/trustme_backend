@@ -57,7 +57,8 @@ async fn main() -> Result<()> {
         &cfg.storage_path,
         cfg.deleted_messages_retention,
         cfg.offline_messages_retention,
-    )?;
+    )?
+    .with_inbox_limits(cfg.limits.max_inbox_bytes, cfg.limits.inbox_disk_reserve);
     storage.start_periodic_cleanup(Duration::from_secs_f64(3600.0 * 24.0));
     // Хранилище файлов открывается один раз на процесс: при открытии идёт
     // сверка с каталогом, а замки скачиваний и загрузок общие для всех

@@ -197,6 +197,23 @@ struct Totals {
     ready_count: AtomicU64,
     uploading_bytes: AtomicU64,
     uploading_count: AtomicU64,
+    writing_bytes: AtomicU64,
+}
+
+struct DiskWrite<'a>(&'a AtomicU64, u64);
+impl<'a> DiskWrite<'a> {
+    fn new(total: &'a AtomicU64, bytes: u64) -> Self {
+        total.fetch_add(bytes, Ordering::SeqCst);
+        Self(total, bytes)
+    }
+    fn pending(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+impl Drop for DiskWrite<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::SeqCst);
+    }
 }
 
 /// Удержание блоба на время удаления: ворота на запись и слот загрузки.
@@ -220,6 +237,12 @@ fn gone_of(outcome: &Removal) -> Option<BlobReject> {
 enum Sign {
     Add,
     Sub,
+}
+
+fn pending_key(uploader: &UserId) -> [u8; 33] {
+    let mut key = owner_usage_key(uploader);
+    key[0] = b'u';
+    key
 }
 
 impl BlobStore {
@@ -410,12 +433,20 @@ impl BlobStore {
         {
             return Ok(Some(BlobReject::Quota));
         }
-        // Незавершённые загрузки уже заняли место объявленным размером, даже
-        // если байт ещё не прислали.
+        // Ящик и суточный бюджет по-прежнему учитывают весь файл.
+        // Для диска считаем только записанное и один следующий кусок.
+        if self.inner.totals.uploading_count.load(Ordering::Relaxed) >= 2048
+            || self.usage_of(&pending_key(uploader))? >= 32
+        {
+            return Ok(Some(BlobReject::Quota));
+        }
         let available = fs2::available_space(&self.inner.dir)
             .context("failed to read free space of the blob directory")?;
-        let pending = self.inner.totals.uploading_bytes.load(Ordering::Relaxed);
-        if available.saturating_sub(pending) < cfg.disk_reserve.saturating_add(size) {
+        if available
+            < cfg
+                .disk_reserve
+                .saturating_add(size.min(cfg.chunk_max as u64))
+        {
             return Ok(Some(BlobReject::Quota));
         }
         let size_for_budget = usize::try_from(charge).unwrap_or(usize::MAX);
@@ -470,7 +501,8 @@ impl BlobStore {
         data: &[u8],
         now: u64,
     ) -> Result<Result<ChunkOk, ChunkReject>> {
-        if slot.dead || slot.conn != conn || slot.file.is_none() {
+        let takeover = slot.dead || slot.conn != conn || slot.file.is_none();
+        if takeover {
             // Пока ждали слот, блоб могли удалить или дописать.
             let current = match self.uploading(uploader, id)? {
                 Ok(current) => current,
@@ -479,7 +511,16 @@ impl BlobStore {
                     return Ok(Err(reject));
                 }
             };
-            if let Err(err) = self.take_over(slot, conn, id, &current, now).await {
+            if data.is_empty()
+                || offset != current.committed_offset
+                || offset.saturating_add(data.len() as u64) > current.size
+            {
+                return Ok(Err(ChunkReject {
+                    reason: BlobReject::Invalid,
+                    expected_offset: current.committed_offset,
+                }));
+            }
+            if let Err(err) = self.take_over(slot, conn, id, &current).await {
                 return Ok(Err(ChunkReject {
                     reason: io_reject(&err)?,
                     expected_offset: current.committed_offset,
@@ -500,6 +541,22 @@ impl BlobStore {
                 expected_offset,
             }));
         };
+        // Между проверкой и завершением записи свободное место ещё не
+        // отражает параллельные куски. Резервируем их до конца операции.
+        let reserved = DiskWrite::new(&self.inner.totals.writing_bytes, len);
+        let available = fs2::available_space(&self.inner.dir)?;
+        if available
+            < self
+                .inner
+                .cfg()
+                .disk_reserve
+                .saturating_add(reserved.pending())
+        {
+            return Ok(Err(ChunkReject {
+                reason: BlobReject::Quota,
+                expected_offset,
+            }));
+        }
         if let Err(err) = file.write_all(data).await {
             // Дескриптор после сбоя записи не годится: следующий кусок
             // переоткроет файл и обрежет его до последнего сброса.
@@ -536,7 +593,6 @@ impl BlobStore {
         conn: u64,
         id: &BlobId,
         live: &LiveBlob,
-        now: u64,
     ) -> io::Result<()> {
         slot.file = None;
         tokio::fs::create_dir_all(self.subdir(id)).await?;
@@ -553,16 +609,6 @@ impl BlobStore {
         slot.written = live.committed_offset;
         slot.synced = live.committed_offset;
         slot.dead = false;
-        // Возобновлённая загрузка — активность: иначе чистка могла бы снять
-        // её до следующего сброса на диск.
-        let _meta = self.meta();
-        if let Ok(Some(BlobRecord::Live(mut current))) = self.get_record(id)
-            && !current.ready
-        {
-            let old = BlobRecord::Live(current.clone());
-            current.last_activity = now;
-            let _ = self.put_record(id, Some(&old), &BlobRecord::Live(current));
-        }
         Ok(())
     }
 
@@ -719,6 +765,7 @@ impl BlobStore {
         current.committed_offset = current.size;
         let expires_at = current.expires_at;
         self.put_record(id, Some(&old), &BlobRecord::Live(current.clone()))?;
+        self.adjust_usage(&pending_key(&current.uploader), -1)?;
         self.move_to_ready(&current);
         Ok(Ok(expires_at))
     }
@@ -1357,6 +1404,7 @@ impl BlobStore {
         let (bytes, count) = if live.ready {
             (&totals.ready_bytes, &totals.ready_count)
         } else {
+            self.adjust_usage(&pending_key(&live.uploader), delta(1))?;
             (&totals.uploading_bytes, &totals.uploading_count)
         };
         match sign {
@@ -2230,6 +2278,54 @@ mod tests {
         // 64 КиБ / 8 КиБ.
         assert_eq!(accepted, 8);
         assert_eq!(usage(&fx, &owner_usage_key(&OWNER)), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn invalid_resume_does_not_extend_upload_or_take_the_slot() {
+        let fx = fixture("stale");
+        let req = request(None, b"abcd", 42);
+        fx.store.init(&SENDER, &req, NOW).unwrap().unwrap();
+        fx.store
+            .write_chunk(1, &SENDER, &req.blob_id, 0, b"a", NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            fx.store
+                .write_chunk(2, &SENDER, &req.blob_id, 0, b"", NOW + 599)
+                .await
+                .unwrap()
+                .is_err()
+        );
+        fx.store
+            .write_chunk(1, &SENDER, &req.blob_id, 1, b"b", NOW + 599)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fx.store.cleanup(NOW + 601).await.unwrap().stale_uploads, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_limit_is_rebuilt_and_returned() {
+        let mut fx = fixture("pending");
+        for i in 0..32 {
+            fx.store
+                .init(&SENDER, &request(None, b"ab", i), NOW)
+                .unwrap()
+                .unwrap();
+        }
+        fx.reopen();
+        let req = request(None, b"ab", 33);
+        assert_eq!(
+            fx.store.init(&SENDER, &req, NOW).unwrap(),
+            Err(BlobReject::Quota)
+        );
+        fx.store
+            .delete(&blob_id_of(&secret(1)), &TOKEN, NOW)
+            .await
+            .unwrap()
+            .unwrap();
+        fx.store.init(&SENDER, &req, NOW).unwrap().unwrap();
     }
 
     #[tokio::test]
