@@ -1653,7 +1653,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         let store = QueueStore::open(&db).unwrap();
         assert!(store.is_queue_only(&ALICE).unwrap());
         assert!(!store.is_queue_only(&BOB).unwrap());
@@ -1691,7 +1691,7 @@ mod tests {
                 .unwrap();
             store.revoke(&ALICE, &gone, NOW + 1).unwrap().unwrap();
         }
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         let store = QueueStore::open(&db).unwrap();
         assert_eq!(store.owner_of(&q, NOW).unwrap(), Some(ALICE));
         assert_eq!(store.owner_of(&gone, NOW).unwrap(), None);

@@ -609,7 +609,7 @@ mod tests {
                 .unwrap();
             db.flush().unwrap();
         }
-        let db = sled::open(&dir).unwrap();
+        let db = crate::state::reopen_db(&dir);
         let store = UserIdentityStore::open(&db).unwrap();
         assert_eq!(
             store.key_state(&chain.user_id()).unwrap(),

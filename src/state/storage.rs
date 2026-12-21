@@ -1806,12 +1806,16 @@ mod tests {
         cleanup(&path);
     }
 
+    fn reopen_storage(path: &str) -> anyhow::Result<Storage> {
+        crate::state::reopen(|| Storage::open(path, keep_for_days(30), keep_for_days(30)))
+    }
+
     #[test]
     fn fresh_database_is_marked_as_current_format() {
         let path = temp_path("fresh_marker");
         drop(Storage::open(&path, keep_for_days(30), keep_for_days(30)).unwrap());
 
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         assert_eq!(storage_version(&db), Some(vec![5u8]));
 
         drop(db);
@@ -1836,7 +1840,7 @@ mod tests {
         let before = dump_tree(&db, "inbox");
         drop(db);
 
-        let err = Storage::open(&path, keep_for_days(30), keep_for_days(30))
+        let err = reopen_storage(&path)
             .err()
             .expect("база v1 обязана остановить старт");
         assert!(
@@ -1844,7 +1848,7 @@ mod tests {
             "ошибка обязана назвать формат: {err}"
         );
 
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         assert_eq!(dump_tree(&db, "inbox"), before);
         assert_eq!(storage_version(&db), None);
 
@@ -1878,7 +1882,7 @@ mod tests {
         let before = dump_tree(&db, "inbox");
         drop(db);
 
-        let err = Storage::open(&path, keep_for_days(30), keep_for_days(30))
+        let err = reopen_storage(&path)
             .err()
             .expect("база v2 обязана остановить старт");
         assert!(
@@ -1886,7 +1890,7 @@ mod tests {
             "ошибка обязана назвать формат: {err}"
         );
 
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         assert_eq!(dump_tree(&db, "inbox"), before);
         assert_eq!(storage_version(&db), Some(vec![2u8]));
 
@@ -1931,9 +1935,13 @@ mod tests {
         db.flush().unwrap();
         drop(db);
 
-        assert!(Storage::open(&path, keep_for_days(30), keep_for_days(30)).is_err());
+        let err = reopen_storage(&path).err().expect("invalid v4 header");
+        assert!(
+            format!("{err:#}").contains("shorter than the v4 header"),
+            "{err:#}"
+        );
 
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         assert_eq!(
             dump_tree(&db, "inbox"),
             vec![(build_user_key(&user(1), 1), v4_value)],
@@ -1945,7 +1953,7 @@ mod tests {
         db.flush().unwrap();
         drop(db);
 
-        let storage = Storage::open(&path, keep_for_days(30), keep_for_days(30)).unwrap();
+        let storage = reopen_storage(&path).unwrap();
         let drained = storage.drain_inbox(&user(1), 10).unwrap();
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].body, b"v4 body longer than eight bytes");
@@ -1953,7 +1961,7 @@ mod tests {
         drop(storage);
 
         // И повторное открытие уже мигрированной базы ничего не меняет.
-        let storage = Storage::open(&path, keep_for_days(30), keep_for_days(30)).unwrap();
+        let storage = reopen_storage(&path).unwrap();
         let drained = storage.drain_inbox(&user(1), 10).unwrap();
         assert_eq!(drained[0].body, b"v4 body longer than eight bytes");
 
@@ -1989,7 +1997,7 @@ mod tests {
         db.flush().unwrap();
         drop(db);
 
-        let storage = Storage::open(&path, keep_for_days(30), keep_for_days(30)).unwrap();
+        let storage = reopen_storage(&path).unwrap();
         let drained = storage.drain_inbox(&user(1), 10).unwrap();
 
         assert_eq!(drained.len(), 1);
@@ -2034,7 +2042,7 @@ mod tests {
         db.flush().unwrap();
         drop(db);
 
-        let storage = Storage::open(&path, keep_for_days(30), keep_for_days(30)).unwrap();
+        let storage = reopen_storage(&path).unwrap();
         let drained = storage.drain_inbox(&user(1), 10).unwrap();
 
         assert_eq!(drained.len(), 1);

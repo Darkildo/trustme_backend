@@ -87,14 +87,13 @@ mod tests {
                 RetentionPolicy::KeepFor(Duration::from_secs(3600)),
                 RetentionPolicy::Disabled,
             )
-            .unwrap()
         };
         let recipient = [1; 32];
         let sender = [2; 32];
         let queue = [3; 32];
         let (account_id, device_id);
         {
-            let storage = open();
+            let storage = open().unwrap();
             account_id = storage
                 .enqueue_inbox_with_queue(
                     &recipient,
@@ -127,7 +126,7 @@ mod tests {
             storage.db.flush().unwrap();
         }
         {
-            let storage = open();
+            let storage = crate::state::reopen(open).unwrap();
             assert_eq!(
                 storage.message_queues.len(),
                 2,

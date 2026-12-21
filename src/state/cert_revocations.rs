@@ -449,7 +449,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
-        let db = sled::open(&path).unwrap();
+        let db = crate::state::reopen_db(&path);
         let store = CertRevocationStore::open(&db).unwrap();
         assert_eq!(store.revoked_since(&ALICE, 4).unwrap(), Some(NOW));
         drop(store);
